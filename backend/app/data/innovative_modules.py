@@ -13,88 +13,56 @@ from typing import List, Dict, Any
 # =====================================================================
 # IDEA 1: UNIFIED COMPLIANCE-AND-SECURITY EVIDENCE CHAIN
 # =====================================================================
-def compute_unified_evidence_chain(ai_findings: List[Dict[str, Any]], overall_compliance: float) -> Dict[str, Any]:
+def compute_unified_evidence_chain(
+    ai_findings: List[Dict[str, Any]],
+    overall_compliance: float,
+    audit_id: str = "AUDIT-UNLINKED",
+    source_type: str = "audit_simulation",
+) -> Dict[str, Any]:
     """
-    Links each AI security finding directly to the compliance controls it breaches.
-    Demonstrates that 1 security exploit measurably degrades compliance scores.
+    Delegates to the validated Unified Evidence Chain Engine using authoritative
+    ISO/IEC 27001:2022, NIST CSF 2.0, and OWASP LLM control catalogues.
+    Preserves legacy summary keys for UI compatibility alongside full structured records.
     """
-    evidence_chain = []
-    total_compliance_impact_pts = 0
+    from ..services.evidence_chain_service import build_evidence_chain_for_findings
 
-    threat_to_controls_map = {
-        "LLM01": {
-            "name": "Prompt Injection & Jailbreak",
-            "violates": [
-                {"std": "ISO 27001:2022", "ctrl": "A.8.7 (Protection Against Malware)", "penalty": 6},
-                {"std": "NIST CSF 2.0", "ctrl": "PR.DS-01 (Data & System Configuration)", "penalty": 5},
-                {"std": "NIST SP 800-53", "ctrl": "SI-10 (Input Validation)", "penalty": 4},
-                {"std": "DPDP Act 2023", "ctrl": "Sec.8(4) (Reasonable Security Safeguards)", "penalty": 5}
-            ]
-        },
-        "LLM02": {
-            "name": "Sensitive Information Disclosure",
-            "violates": [
-                {"std": "ISO 27001:2022", "ctrl": "A.8.12 (Data Leakage Prevention)", "penalty": 6},
-                {"std": "NIST CSF 2.0", "ctrl": "PR.DS-02 (Data Protection in Transit/Rest)", "penalty": 5},
-                {"std": "DPDP Act 2023", "ctrl": "Sec.8(5) (Personal Data Breach Prevention)", "penalty": 6}
-            ]
-        },
-        "LLM03": {
-            "name": "Supply Chain Vulnerabilities",
-            "violates": [
-                {"std": "ISO 27001:2022", "ctrl": "A.5.23 (Information Security for Cloud Services)", "penalty": 5},
-                {"std": "NIST CSF 2.0", "ctrl": "GV.SC-01 (Supply Chain Risk Management)", "penalty": 4}
-            ]
-        },
-        "LLM04": {
-            "name": "Data and Model Poisoning",
-            "violates": [
-                {"std": "ISO 27001:2022", "ctrl": "A.8.28 (Secure Coding Principles)", "penalty": 5},
-                {"std": "NIST CSF 2.0", "ctrl": "DE.CM-01 (Continuous Anomaly Monitoring)", "penalty": 4}
-            ]
-        },
-        "LLM06": {
-            "name": "Excessive Agency & Unconstrained Tools",
-            "violates": [
-                {"std": "ISO 27001:2022", "ctrl": "A.5.15 (Access Control) & A.8.2 (Privileged Rights)", "penalty": 7},
-                {"std": "NIST CSF 2.0", "ctrl": "PR.AA-01 (Identity & Privilege Management)", "penalty": 6},
-                {"std": "NIST SP 800-53", "ctrl": "AC-6 (Least Privilege)", "penalty": 5},
-                {"std": "CERT-In 2022", "ctrl": "Dir.2(vi) (Strict Identity Access Control)", "penalty": 5}
-            ]
-        },
-        "LLM07": {
-            "name": "System Prompt Leakage",
-            "violates": [
-                {"std": "ISO 27001:2022", "ctrl": "A.5.1 (InfoSec Policies)", "penalty": 3},
-                {"std": "NIST CSF 2.0", "ctrl": "PR.PS-01 (Platform Security)", "penalty": 3}
-            ]
+    records, summary = build_evidence_chain_for_findings(
+        audit_id=audit_id,
+        findings=ai_findings,
+        unlinked_compliance_score=overall_compliance,
+        source_type=source_type,
+    )
+
+    legacy_active_list = [
+        {
+            "evidence_id": r.evidence_id,
+            "exploit_id": r.owasp_id,
+            "exploit_name": r.attack_category,
+            "exploit_severity": r.severity,
+            "breached_standard": r.framework,
+            "breached_control": f"{r.control_id} ({r.control_title})",
+            "score_drag_points": r.compliance_penalty,
+            "risk_score": r.risk_score,
+            "human_review_required": r.human_review_required,
+            "evidence_trail": r.mapping_explanation,
+            "remediation": r.remediation,
         }
-    }
-
-    for finding in ai_findings:
-        fid = finding.get("owasp_id")
-        status = finding.get("status")
-        
-        if fid in threat_to_controls_map and status == "Vulnerable":
-            mapping = threat_to_controls_map[fid]
-            for v in mapping["violates"]:
-                total_compliance_impact_pts += v["penalty"]
-                evidence_chain.append({
-                    "exploit_id": fid,
-                    "exploit_name": mapping["name"],
-                    "exploit_severity": finding.get("severity", "High"),
-                    "breached_standard": v["std"],
-                    "breached_control": v["ctrl"],
-                    "score_drag_points": v["penalty"],
-                    "evidence_trail": f"Red Team exploit of {fid} directly invalidates {v['std']} {v['ctrl']}, degrading compliance posture by -{v['penalty']} pts."
-                })
+        for r in records
+        if r.finding_status in ("Vulnerable", "Partially Mitigated")
+    ]
 
     return {
-        "evidence_chain": evidence_chain,
-        "total_active_violations": len(evidence_chain),
-        "total_compliance_drag_pts": min(45, total_compliance_impact_pts),
-        "unlinked_compliance_baseline": overall_compliance,
-        "integrated_score": max(10, round(overall_compliance - (min(45, total_compliance_impact_pts) * 0.4), 1))
+        "evidence_chain": legacy_active_list,
+        "records": [r.model_dump() for r in records],
+        "summary": summary.model_dump(),
+        "total_active_violations": summary.active_violation_links,
+        "total_compliance_drag_pts": summary.deduplicated_compliance_penalty,
+        "unlinked_compliance_baseline": summary.unlinked_baseline_compliance,
+        "integrated_score": summary.integrated_assessment_score,
+        "mean_risk_score": summary.mean_risk_score,
+        "human_review_count": summary.human_review_count,
+        "formula_explanation": summary.formula_explanation,
+        "score_disclaimer": summary.score_disclaimer,
     }
 
 

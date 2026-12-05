@@ -7,8 +7,14 @@ async function loadHistory() {
   if (!container) return;
 
   try {
-    const res = await fetch("/api/analyses");
+    await ensureAuthenticated();
+    const res = await authFetch("/api/analyses");
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to load history (${res.status})`);
+    }
     const analyses = await res.json();
+    const allowDelete = canDeleteRecords();
 
     if (!analyses || analyses.length === 0) {
       container.innerHTML = `
@@ -30,10 +36,12 @@ async function loadHistory() {
     container.innerHTML = `
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 14px;">
         <p style="font-size: 13px; color: var(--fg-muted);">${analyses.length} inspection record${analyses.length > 1 ? 's' : ''} stored in persistent database.</p>
-        <button type="button" class="btn btn-outline" onclick="clearAllHistory()" style="font-size: 12px; padding: 6px 12px;">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px;"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-          Clear all
-        </button>
+        ${allowDelete ? `
+          <button type="button" class="btn btn-outline" onclick="clearAllHistory()" style="font-size: 12px; padding: 6px 12px;">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px;"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+            Clear all
+          </button>
+        ` : ''}
       </div>
 
       <div class="panel" style="padding: 0; overflow-x: auto;">
@@ -55,23 +63,25 @@ async function loadHistory() {
               return `
                 <tr style="border-bottom: 1px solid var(--border); transition: background-color 0.15s ease;">
                   <td style="padding: 14px 18px;">
-                    <a href="/findings.html?id=${a.id}" onclick="localStorage.setItem('sentinel_current_id', '${a.id}')" style="font-family: var(--font-mono); font-weight: 600; font-size: 13px; color: var(--fg-main);">${a.submission.filename}</a>
-                    <p style="font-size: 11px; color: var(--fg-muted); margin-top: 2px;">${dateStr}</p>
+                    <a href="/findings.html?id=${escapeHtml(a.id)}" onclick="localStorage.setItem('sentinel_current_id', '${escapeHtml(a.id)}')" style="font-family: var(--font-mono); font-weight: 600; font-size: 13px; color: var(--fg-main);">${escapeHtml(a.submission.filename)}</a>
+                    <p style="font-size: 11px; color: var(--fg-muted); margin-top: 2px;">${escapeHtml(dateStr)}</p>
                   </td>
                   <td style="padding: 14px 12px;">
-                    <span class="badge-tag">${a.submission.language}</span>
+                    <span class="badge-tag">${escapeHtml(a.submission.language)}</span>
                   </td>
                   <td style="padding: 14px 12px; font-family: var(--font-mono);">${findingsCount}</td>
                   <td style="padding: 14px 12px; font-family: var(--font-mono); font-weight: 600;">${a.metrics.overallHealth}/100</td>
                   <td style="padding: 14px 12px;">${getVerdictBadge(a.summary.verdict)}</td>
                   <td style="padding: 14px 18px; text-align: right;">
                     <div style="display: inline-flex; gap: 6px;">
-                      <a href="/findings.html?id=${a.id}" onclick="localStorage.setItem('sentinel_current_id', '${a.id}')" class="btn btn-outline" style="padding: 4px 8px; font-size: 12px;" title="View inspection">
+                      <a href="/findings.html?id=${escapeHtml(a.id)}" onclick="localStorage.setItem('sentinel_current_id', '${escapeHtml(a.id)}')" class="btn btn-outline" style="padding: 4px 8px; font-size: 12px;" title="View inspection">
                         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px;"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>
                       </a>
-                      <button type="button" class="btn btn-outline" onclick="deleteHistoryItem('${a.id}')" style="padding: 4px 8px; font-size: 12px; color: var(--destructive);" title="Delete inspection">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px;"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
-                      </button>
+                      ${allowDelete ? `
+                        <button type="button" class="btn btn-outline" onclick="deleteHistoryItem('${escapeHtml(a.id)}')" style="padding: 4px 8px; font-size: 12px; color: var(--destructive);" title="Delete inspection">
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px;"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path></svg>
+                        </button>
+                      ` : ''}
                     </div>
                   </td>
                 </tr>
@@ -82,17 +92,20 @@ async function loadHistory() {
       </div>
     `;
   } catch (err) {
-    container.innerHTML = `<p style="color: var(--destructive);">Failed to load history: ${err.message}</p>`;
+    container.innerHTML = `<p style="color: var(--destructive);">Failed to load history: ${escapeHtml(err.message)}</p>`;
   }
 }
 
 async function deleteHistoryItem(id) {
   if (!confirm("Are you sure you want to delete this analysis record?")) return;
   try {
-    const res = await fetch(`/api/analyses/${id}`, { method: "DELETE" });
+    const res = await authFetch(`/api/analyses/${encodeURIComponent(id)}`, { method: "DELETE" });
     if (res.ok) {
       toast.success("Analysis deleted");
       loadHistory();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.detail || "Delete forbidden");
     }
   } catch (err) {
     toast.error("Failed to delete analysis");
@@ -102,11 +115,14 @@ async function deleteHistoryItem(id) {
 async function clearAllHistory() {
   if (!confirm("Are you sure you want to clear all analysis history?")) return;
   try {
-    const res = await fetch("/api/analyses", { method: "DELETE" });
+    const res = await authFetch("/api/analyses", { method: "DELETE" });
     if (res.ok) {
       toast.success("History cleared");
       localStorage.removeItem("sentinel_current_id");
       loadHistory();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      toast.error(err.detail || "Clear all forbidden");
     }
   } catch (err) {
     toast.error("Failed to clear history");

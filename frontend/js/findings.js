@@ -9,11 +9,17 @@ async function loadFindings() {
   const container = document.getElementById("findings-content");
   if (!container) return;
 
+  try {
+    await ensureAuthenticated();
+  } catch (e) {
+    return;
+  }
+
   const urlParams = new URLSearchParams(window.location.search);
   const idFromUrl = urlParams.get("id");
   if (idFromUrl) {
     try {
-      const res = await fetch(`/api/analyses/${idFromUrl}`);
+      const res = await authFetch(`/api/analyses/${encodeURIComponent(idFromUrl)}`);
       if (res.ok) currentRecord = await res.json();
     } catch (e) {}
   }
@@ -343,15 +349,6 @@ function toggleCardDetail(id) {
       if (chev) chev.style.transform = "none";
     }
   }
-}
-
-function escapeHtml(str) {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#039;");
 }
 
 document.addEventListener("DOMContentLoaded", loadFindings);

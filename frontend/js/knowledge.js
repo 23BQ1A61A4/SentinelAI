@@ -14,7 +14,12 @@ async function loadKnowledgeBase() {
   if (!listContainer || !detailContainer) return;
 
   try {
-    const res = await fetch("/api/knowledge");
+    await ensureAuthenticated();
+    const res = await authFetch("/api/knowledge");
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || `Failed to load knowledge base (${res.status})`);
+    }
     allDocs = await res.json();
 
     if (countLabel) {

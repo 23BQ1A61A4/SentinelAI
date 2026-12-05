@@ -10,11 +10,13 @@ import hmac
 import json
 import os
 import secrets
+import sqlite3
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from ..config import JWT_EXPIRE_SECONDS, JWT_SECRET_PATH
+from ..config import DATABASE_PATH, JWT_EXPIRE_SECONDS, JWT_SECRET_PATH
 
 # Optional strong third-party KDF libraries
 try:
@@ -201,3 +203,132 @@ def verify_access_token(token: str) -> Optional[Dict[str, Any]]:
         return payload
     except Exception:
         return None
+
+
+# ---------------- Temporary Sliding-Window Login Rate Limiter ----------------
+LOGIN_RATE_LIMIT_MAX_ATTEMPTS = 5
+LOGIN_RATE_LIMIT_WINDOW_SECONDS = 60
+LOGIN_RATE_LIMIT_COOLDOWN_SECONDS = 120
+
+_login_rate_lock = threading.Lock()
+_login_attempts: Dict[str, List[float]] = {}
+_login_blocked_until: Dict[str, float] = {}
+
+
+def _rate_db_connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DATABASE_PATH, timeout=5.0)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS login_rate_limits (
+            identifier TEXT PRIMARY KEY,
+            failures_json TEXT NOT NULL,
+            blocked_until REAL NOT NULL DEFAULT 0.0
+        )
+    """)
+    return conn
+
+
+def _load_rate_state(key: str) -> Tuple[List[float], float]:
+    try:
+        conn = _rate_db_connect()
+        cur = conn.cursor()
+        cur.execute("SELECT failures_json, blocked_until FROM login_rate_limits WHERE identifier = ?", (key,))
+        row = cur.fetchone()
+        conn.close()
+        if row:
+            failures = json.loads(row[0] or "[]")
+            return [float(x) for x in failures], float(row[1] or 0.0)
+        return [], 0.0
+    except Exception:
+        return list(_login_attempts.get(key, [])), float(_login_blocked_until.get(key, 0.0))
+
+
+def _save_rate_state(key: str, failures: List[float], blocked_until: float) -> None:
+    if failures:
+        _login_attempts[key] = failures
+    else:
+        _login_attempts.pop(key, None)
+    if blocked_until > 0.0:
+        _login_blocked_until[key] = blocked_until
+    else:
+        _login_blocked_until.pop(key, None)
+
+    try:
+        conn = _rate_db_connect()
+        if not failures and blocked_until <= 0.0:
+            conn.execute("DELETE FROM login_rate_limits WHERE identifier = ?", (key,))
+        else:
+            conn.execute(
+                """
+                INSERT INTO login_rate_limits (identifier, failures_json, blocked_until)
+                VALUES (?, ?, ?)
+                ON CONFLICT(identifier) DO UPDATE SET
+                    failures_json = excluded.failures_json,
+                    blocked_until = excluded.blocked_until
+                """,
+                (key, json.dumps(failures), float(blocked_until)),
+            )
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass
+
+
+def check_login_rate_limit(identifier: str, now: Optional[float] = None) -> Tuple[bool, int]:
+    """
+    Checks whether a login identifier (e.g. client_ip:username) is currently in a
+    temporary rate-limit cooldown (SQLite-backed across workers). Never permanently locks accounts.
+    Returns (allowed, retry_after_seconds).
+    """
+    key = (identifier or "anonymous").strip().lower()
+    ts = float(now if now is not None else time.time())
+    with _login_rate_lock:
+        failures, blocked_until = _load_rate_state(key)
+        if blocked_until > ts:
+            return False, max(1, int(blocked_until - ts))
+        cutoff = ts - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+        recent = [t for t in failures if t >= cutoff]
+        if blocked_until > 0.0 or len(recent) != len(failures):
+            _save_rate_state(key, recent, 0.0)
+        return True, 0
+
+
+def record_failed_login(identifier: str, now: Optional[float] = None) -> Tuple[bool, int]:
+    """
+    Records a failed login attempt inside the sliding window and activates a temporary
+    cooldown once LOGIN_RATE_LIMIT_MAX_ATTEMPTS is reached.
+    Returns (is_now_throttled, retry_after_seconds).
+    """
+    key = (identifier or "anonymous").strip().lower()
+    ts = float(now if now is not None else time.time())
+    with _login_rate_lock:
+        failures, existing_blocked = _load_rate_state(key)
+        cutoff = ts - LOGIN_RATE_LIMIT_WINDOW_SECONDS
+        recent = [t for t in failures if t >= cutoff]
+        recent.append(ts)
+        if len(recent) >= LOGIN_RATE_LIMIT_MAX_ATTEMPTS:
+            blocked_until = ts + LOGIN_RATE_LIMIT_COOLDOWN_SECONDS
+            _save_rate_state(key, recent, blocked_until)
+            return True, LOGIN_RATE_LIMIT_COOLDOWN_SECONDS
+        _save_rate_state(key, recent, existing_blocked if existing_blocked > ts else 0.0)
+        return False, 0
+
+
+def clear_login_failures(identifier: str) -> None:
+    """Clears recent failed attempts after a valid authentication."""
+    key = (identifier or "anonymous").strip().lower()
+    with _login_rate_lock:
+        _save_rate_state(key, [], 0.0)
+
+
+def reset_all_login_rate_limits() -> None:
+    """Clears all rate-limit counters in memory and SQLite (intended for isolated test suites)."""
+    with _login_rate_lock:
+        _login_attempts.clear()
+        _login_blocked_until.clear()
+        try:
+            conn = _rate_db_connect()
+            conn.execute("DELETE FROM login_rate_limits")
+            conn.commit()
+            conn.close()
+        except Exception:
+            pass

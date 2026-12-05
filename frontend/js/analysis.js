@@ -65,13 +65,14 @@ async function loadSamples() {
   if (!container) return;
 
   try {
-    const res = await fetch("/api/samples");
+    const res = await authFetch("/api/samples");
+    if (!res.ok) return;
     const samples = await res.json();
 
     container.innerHTML = samples.map(s => `
-      <button type="button" class="btn btn-outline sample-chip" data-id="${s.id}" style="border-radius: 9999px; padding: 6px 12px; font-size: 12px;">
+      <button type="button" class="btn btn-outline sample-chip" data-id="${escapeHtml(s.id)}" style="border-radius: 9999px; padding: 6px 12px; font-size: 12px;">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="width: 13px; height: 13px;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
-        ${s.label}
+        ${escapeHtml(s.label)}
       </button>
     `).join("");
 
@@ -98,16 +99,16 @@ async function runLiveValidation() {
   const valContainer = document.getElementById("validation-result");
   const submitBtn = document.getElementById("run-analysis-btn");
 
-  if (!code.trim()) {
-    if (valContainer) {
+  if (!code.trim() || isReadOnlyAuditor()) {
+    if (valContainer && !code.trim()) {
       valContainer.innerHTML = `<p style="font-size: 13px; color: var(--fg-muted);">Paste or upload code to see language detection and syntax validation.</p>`;
     }
-    if (submitBtn) submitBtn.disabled = true;
+    if (submitBtn) submitBtn.disabled = isReadOnlyAuditor() || !code.trim();
     return;
   }
 
   try {
-    const res = await fetch("/api/validate", {
+    const res = await authFetch("/api/validate", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code, filename, language }),
@@ -180,19 +181,23 @@ async function handleAnalyze() {
     }
   }, 1200);
 
-  const apiKey = localStorage.getItem("sentinel_gemini_api_key") || undefined;
+  const apiKey = localStorage.getItem("sentinel_gemini_api_key") || "";
 
   try {
-    const res = await fetch("/api/analyze", {
+    const reqHeaders = { "Content-Type": "application/json" };
+    if (apiKey.trim()) {
+      reqHeaders["X-Gemini-Api-Key"] = apiKey.trim();
+    }
+    const res = await authFetch("/api/analyze", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ code, filename, language, apiKey }),
+      headers: reqHeaders,
+      body: JSON.stringify({ code, filename, language }),
     });
 
     clearInterval(interval);
 
     if (!res.ok) {
-      const err = await res.json();
+      const err = await res.json().catch(() => ({}));
       throw new Error(err.detail || "Analysis failed");
     }
 
@@ -210,8 +215,23 @@ async function handleAnalyze() {
   }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
+document.addEventListener("DOMContentLoaded", async () => {
   initApiKeyPanel();
+  await ensureAuthenticated();
+  if (isReadOnlyAuditor()) {
+    const runBtn = document.getElementById("run-analysis-btn");
+    if (runBtn) {
+      runBtn.disabled = true;
+      runBtn.title = "External Auditor role is strictly read-only.";
+    }
+    const pageContainer = document.querySelector(".page-container");
+    if (pageContainer) {
+      const notice = document.createElement("div");
+      notice.className = "readonly-banner";
+      notice.textContent = "Read-Only External Auditor Mode: Running new code analyses is restricted to write-authorized roles.";
+      pageContainer.insertBefore(notice, pageContainer.firstChild);
+    }
+  }
   loadSamples();
 
   const codeInput = document.getElementById("code-input");

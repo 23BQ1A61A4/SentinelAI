@@ -7,10 +7,16 @@ async function loadDashboard() {
   if (!container) return;
 
   try {
+    await ensureAuthenticated();
     const [statsRes, historyRes] = await Promise.all([
-      fetch("/api/stats"),
-      fetch("/api/analyses"),
+      authFetch("/api/stats"),
+      authFetch("/api/analyses"),
     ]);
+
+    if (!statsRes.ok || !historyRes.ok) {
+      const errBody = await (statsRes.ok ? historyRes : statsRes).json().catch(() => ({}));
+      throw new Error(errBody.detail || `Failed to load dashboard (${statsRes.status}/${historyRes.status})`);
+    }
 
     const stats = await statsRes.json();
     const history = await historyRes.json();
@@ -126,10 +132,14 @@ async function loadDashboard() {
             ${stats.totalFindings} findings raised across ${stats.totalAnalyses} inspection${stats.totalAnalyses > 1 ? "s" : ""}.
           </p>
           <div style="display: flex; gap: 8px; margin-top: 18px;">
-            <a href="/analysis.html" class="btn btn-primary" style="flex: 1;">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-              New analysis
-            </a>
+            ${isReadOnlyAuditor() ? `
+              <a href="/reports.html" class="btn btn-primary" style="flex: 1;">View audit reports</a>
+            ` : `
+              <a href="/analysis.html" class="btn btn-primary" style="flex: 1;">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+                New analysis
+              </a>
+            `}
             <a href="/knowledge-base.html" class="btn btn-outline" title="Knowledge base">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path></svg>
             </a>
@@ -138,7 +148,7 @@ async function loadDashboard() {
       </div>
     `;
   } catch (err) {
-    container.innerHTML = `<p style="color: var(--destructive);">Failed to load dashboard: ${err.message}</p>`;
+    container.innerHTML = `<p style="color: var(--destructive);">Failed to load dashboard: ${escapeHtml(err.message)}</p>`;
   }
 }
 

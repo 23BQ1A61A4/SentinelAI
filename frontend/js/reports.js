@@ -8,11 +8,13 @@ async function loadReportView() {
   const container = document.getElementById("report-content");
   if (!container) return;
 
+  await ensureAuthenticated();
+
   const urlParams = new URLSearchParams(window.location.search);
   const idFromUrl = urlParams.get("id");
   if (idFromUrl) {
     try {
-      const res = await fetch(`/api/analyses/${idFromUrl}`);
+      const res = await authFetch(`/api/analyses/${encodeURIComponent(idFromUrl)}`);
       if (res.ok) currentRecord = await res.json();
     } catch (e) {}
   }
@@ -44,18 +46,18 @@ async function loadReportView() {
 
   container.innerHTML = `
     <div style="display: flex; gap: 10px; margin-bottom: 18px; flex-wrap: wrap;">
-      <a href="/api/reports/${a.id}/markdown" class="btn btn-primary" download>
+      <button type="button" class="btn btn-primary" onclick="downloadAuthenticatedReport('${escapeHtml(a.id)}', 'markdown', 'code-review-${escapeHtml(a.submission.filename)}.md')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
         Markdown Report
-      </a>
-      <a href="/api/reports/${a.id}/json" class="btn btn-outline" download>
+      </button>
+      <button type="button" class="btn btn-outline" onclick="downloadAuthenticatedReport('${escapeHtml(a.id)}', 'json', 'code-review-${escapeHtml(a.submission.filename)}.json')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
         JSON Export
-      </a>
-      <a href="/api/reports/${a.id}/pdf" class="btn btn-secondary" download>
+      </button>
+      <button type="button" class="btn btn-secondary" onclick="downloadAuthenticatedReport('${escapeHtml(a.id)}', 'pdf', 'code-review-${escapeHtml(a.submission.filename)}.pdf')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg>
         Download PDF Report
-      </a>
+      </button>
       <button type="button" class="btn btn-outline" onclick="window.print()">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 6 2 18 2 18 9"></polyline><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
         Print / PDF

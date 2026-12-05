@@ -300,3 +300,86 @@ def test_api_key_rejected_in_query_params_and_masked_in_errors():
     masked = _safe_error_detail("Pipeline error", RuntimeError(f"Upstream rejected {secret_val}"), secret_val)
     assert secret_val not in masked
     assert "[REDACTED_SECRET]" in masked
+
+
+def test_cors_preflight_allows_gemini_api_key_header():
+    res = client.options(
+        "/audit/custom",
+        headers={
+            "Origin": "http://localhost:8501",
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "Authorization, Content-Type, X-Gemini-Api-Key",
+        },
+    )
+    assert res.status_code == 200
+    allow_headers = res.headers.get("access-control-allow-headers", "").lower()
+    assert "x-gemini-api-key" in allow_headers
+    assert "authorization" in allow_headers
+
+
+def test_report_endpoints_sanitize_exceptions(monkeypatch):
+    admin_headers = _login("admin", "admin123")
+    audit_resp = client.post("/audit/org-fintech-01", headers=admin_headers)
+    assert audit_resp.status_code == 200
+    audit_id = audit_resp.json()["audit_id"]
+
+    secret_val = "AIzaReportSecretFailure9876543210123"
+    from backend.app import main as main_mod
+    from backend.app.services import excel_generator
+
+    def _boom_pdf(_record):
+        raise RuntimeError(f"PDF renderer failed with token {secret_val}")
+
+    def _boom_excel(_data):
+        raise RuntimeError(f"Excel exporter failed with token {secret_val}")
+
+    monkeypatch.setattr(main_mod.report_agent, "generate_pdf", _boom_pdf)
+    monkeypatch.setattr(excel_generator, "generate_excel_report", _boom_excel)
+
+    r_pdf = client.get(f"/report/{audit_id}/pdf", headers=admin_headers)
+    assert r_pdf.status_code == 500
+    assert secret_val not in r_pdf.text
+    assert "[REDACTED_SECRET]" in r_pdf.text
+
+    r_excel = client.get(f"/report/{audit_id}/excel", headers=admin_headers)
+    assert r_excel.status_code == 500
+    assert secret_val not in r_excel.text
+    assert "[REDACTED_SECRET]" in r_excel.text
+
+
+def test_external_auditor_read_only_across_all_write_routes():
+    auditor_headers = _login("auditor", "audit123")
+    custom_org = {
+        "id": "org-ro-test",
+        "name": "ReadOnly Test Corp",
+        "industry": "SaaS",
+        "size": "100",
+        "annual_revenue_usd": 1000000.0,
+        "description": "Test",
+        "llm_system_description": "Test Bot",
+        "existing_controls": {"has_security_policy": True},
+    }
+
+    assert client.post("/audit/org-fintech-01", headers=auditor_headers).status_code == 403
+    assert client.post("/audit/custom", json=custom_org, headers=auditor_headers).status_code == 403
+    assert client.delete("/audit/AUDIT-NONEXISTENT", headers=auditor_headers).status_code == 403
+    assert client.post("/compliance/check", json=custom_org, headers=auditor_headers).status_code == 403
+    assert client.post("/ai-security/test", json=custom_org, headers=auditor_headers).status_code == 403
+    assert client.post("/agents/debate", json=custom_org, headers=auditor_headers).status_code == 403
+    assert client.post("/query", json={"query": "ISO 27001"}, headers=auditor_headers).status_code == 403
+    assert client.post("/settings/save", json={"threshold": 0.5}, headers=auditor_headers).status_code == 403
+    assert client.post("/api/validate", json={"code": "x=1"}, headers=auditor_headers).status_code == 403
+    assert client.post("/api/analyze", json={"code": "x=1"}, headers=auditor_headers).status_code == 403
+    assert client.post("/api/chat", json={"question": "SQLi?"}, headers=auditor_headers).status_code == 403
+    assert client.delete("/api/analyses/nonexistent", headers=auditor_headers).status_code == 403
+    assert client.delete("/api/analyses", headers=auditor_headers).status_code == 403
+    assert client.get("/admin/users", headers=auditor_headers).status_code == 403
+    assert client.get("/admin/logs", headers=auditor_headers).status_code == 403
+
+    # Read-only endpoints remain accessible to External Auditor
+    assert client.get("/organizations", headers=auditor_headers).status_code == 200
+    assert client.get("/history", headers=auditor_headers).status_code == 200
+    assert client.get("/api/analyses", headers=auditor_headers).status_code == 200
+    assert client.get("/api/stats", headers=auditor_headers).status_code == 200
+    assert client.get("/api/samples", headers=auditor_headers).status_code == 200
+    assert client.get("/api/knowledge", headers=auditor_headers).status_code == 200

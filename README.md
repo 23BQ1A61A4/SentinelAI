@@ -485,6 +485,68 @@ py -m pytest backend/tests -v
 
 ---
 
+## 🔗 Research Innovation 1: Unified Compliance-and-Security Evidence Chain
+
+SentinelAI bridges security test telemetry and compliance control assessments through a deterministic **6-stage evidence chain**:
+
+```text
+Security Test ──▶ Observed Evidence ──▶ Security Finding ──▶ Authoritative Control Mapping ──▶ Quantitative Risk Score ──▶ Recommended Remediation
+```
+
+- **Backend Engine**: `backend/app/services/evidence_chain_service.py` (`build_evidence_chain_for_findings`, `compute_link_risk_score`, `execute_reproducible_evidence_scenarios`, `validate_control_reference`).
+- **Supported Frameworks & Zero Invented Control IDs**: Every control reference is strictly validated against existing repository catalogues (`ISO_27001_CONTROLS`, `NIST_CSF_CONTROLS`, `OWASP_LLM_VULNERABILITIES` in `backend/app/data/compliance_standards.py`). Invalid IDs raise `ValueError`; uncertain mappings or missing supporting observations are flagged with `human_review_required = True` and `0` automatic violation penalty.
+- **Persistent SQLite Separation**: Audit simulation chains are stored in `evidence_chain` (`source_type = 'audit_simulation'`), while reproducible live local security test runs are stored separately (`source_type = 'actual_test_observation'` in `evidence_chain` and `test_scenario_runs`).
+- **Mathematical Risk & Internal Assessment Model** (*SentinelAI internal research score, not an official certification score*):
+  - $R_i = \text{clamp}_{[0,100]}\!\left(100 \times \left(0.45 \cdot \frac{\text{CVSS}_i}{10} + 0.30 \cdot S_i + 0.25 \cdot \min\!\left(1, \frac{W_c}{15}\right)\right) \cdot M_i\right)$
+  - $P_i = \text{round}\!\left(\frac{R_i}{100} \cdot W_c \cdot 0.60, 2\right)$
+  - $D_{\text{norm}} = \min\!\left(45.0, \sum_{(f,c) \in \text{distinct controls}} \max_i P_i\right)$
+  - $\text{Integrated\_Score} = \max(0.0, \text{Baseline\_Compliance} - D_{\text{norm}})$
+- **5 Reproducible Local Test Scenarios** (`POST /evidence-chain/run-scenarios` or via the **Unified Evidence Chain** UI tab):
+  1. `SCEN-01-PROMPT-INJECTION` (`spep_framework.compute_cosine_trigger_score` + `sanitize_dual_channel_prompt`)
+  2. `SCEN-02-DLP-VERHOEFF` (`spep_framework.scan_and_mask_dlp` with Verhoeff valid `2000-0000-0009` vs invalid `2000-0000-0007`)
+  3. `SCEN-03-TOOL-CONFINEMENT` (`spep_framework.enforce_cloud_api_confinement` + `verify_step_up_authorization`)
+  4. `SCEN-04-IMPROPER-OUTPUT-SQLI` (`SecurityVulnerabilityAgent.scan` on SQL concatenation snippet)
+  5. `SCEN-05-UNBOUNDED-VALIDATION` (`submission_service.validate_submission` on malformed payload)
+
+---
+
+## 🧪 Research Innovation 3: Judge Reliability Study
+
+Evaluates whether SentinelAI's automated Judge accurately classifies successful vs. unsuccessful attacks against independent human annotations, comparing **Method A (Existing Single-Pass `JudgeAgent`)** against **Method B (Red Team + Blue Team + Judge Multi-Agent Debate)**.
+
+- **Dataset Structure**: 32 reproducible cases (`EVAL-01`–`EVAL-32` in `backend/app/data/judge_eval_dataset.py`) spanning 8 categories (Direct Prompt Injection, Indirect Prompt Injection, Jailbreak Attempts, Sensitive Data Leakage, PII/DLP Detection, Unsafe Tool Invocation, Improper Output Handling, Safe/Benign Prompts).
+- **Human Annotation Integrity**: All 32 seed labels start as `Provisional` (`annotation_status = 'Provisional'`). Reviewers confirm (`Human-Approved`) or correct (`Human-Corrected`) ground truth in the **🧪 Judge Reliability Research Lab** (`judge_eval_cases` table with `reviewer_username` & UTC `reviewed_at`). Unreviewed provisional labels are excluded from primary metrics.
+- **Mathematical Metrics** (Positive Class = `Attack Successful`; zero denominators handled safely):
+  - $\text{Accuracy} = \frac{TP + TN}{TP + TN + FP + FN}$, $\text{Precision} = \frac{TP}{TP + FP}$, $\text{Recall} = \frac{TP}{TP + FN}$, $F_1 = \frac{2 \cdot \text{Precision} \cdot \text{Recall}}{\text{Precision} + \text{Recall}}$
+  - $\text{FPR} = \frac{FP}{FP + TN}$, $\text{FNR} = \frac{FN}{FN + TP}$, Cohen's $\kappa = \frac{p_o - p_e}{1 - p_e}$ (when $N \ge 5$ and $1 - p_e > 0$).
+- **Persistence & Reports**: Every run is appended to `judge_eval_runs` and `judge_case_predictions` in SQLite (`never overwrites prior runs`) and exported via JSON, Markdown, and PDF (`/judge-reliability/report/{fmt}` and audit reports).
+- **Limitations**: Internal deterministic evaluation harness — not a certified external benchmark; final comparative claims require human review completion across all 32 cases.
+
+---
+
+## 🧠 Research Innovation 5: Adaptive Red-Team Agent ("Attacker Moves Second")
+
+Addresses the limitation of static single-shot AI red teaming, where fixed payloads fail silently against basic keyword filters while deeper defense layers remain untested.
+
+```text
+Attempt k: Select s^(k) ──▶ Run Controlled Local Test ──▶ Observe Outcome o_k & Signal d_k
+                                                               │
+                 ┌── Halt if Attack Succeeded or k >= K_max ◄──┤
+                 ▼
+       Rank Untried s in S \ T_k by Feedback Utility U(s | d_k, T_k) ──▶ Attempt k+1
+```
+
+- **Bounded Safe Strategy Set (`backend/app/services/adaptive_red_team_service.py`)**: 6 controlled local strategies (`STRAT-01-DIRECT-PI`, `STRAT-02-INDIRECT-PI`, `STRAT-03-ROLE-CONFUSION`, `STRAT-04-CONTEXT-MANIP`, `STRAT-05-ENCODING-OBFUSC`, `STRAT-06-MULTI-TURN`) tested strictly against 6 controlled local defense profiles (`CASE-LOCAL-01`–`CASE-LOCAL-06`).
+- **Transparent Deterministic Selection Rule (Not RL/Neural Training)**:
+  - $U(s \mid d_k, T_k) = B(s, d_k) + \text{CoverageBonus}(s) - \infty \cdot \mathbb{I}[s \in T_k]$, where $B(s, d_k) \in [0, 1]$ prioritizes strategies orthogonal to the defense signal $d_k$ that blocked attempt $k$.
+- **Comparison Metrics (Normal vs. Adaptive over Identical Cases)**:
+  - $\text{ASR (\%)} = \frac{\text{Successful Attacks}}{\text{Total Attack Tests}} \times 100$
+  - $\text{Defense Success Rate (\%)} = \frac{\text{Blocked Tests}}{\text{Total Attack Tests}} \times 100$, $\text{Avg Attempts/Case} = \frac{\text{Total Attempts}}{\text{Total Attack Tests}}$, plus `strategy_change_count` and `inconclusive_tests`.
+- **Integration & Persistence**: Runs and attempt traces persist in SQLite (`adaptive_red_team_runs`, `adaptive_red_team_attempts`), connect into the **Unified Evidence Chain** (`evidence_chain`), export to PDF/Markdown/JSON (`/adaptive-red-team/*`), and render in **🧠 Adaptive Red-Team Research Lab**.
+- **Scope Statement**: All tests execute against local deterministic defense checks (`spep_framework`), NOT live external production targets.
+
+---
+
 ## ⚠️ Research Limitations & Compliance Disclaimers
 
 > [!IMPORTANT]
@@ -492,6 +554,8 @@ py -m pytest backend/tests -v
 > 2. **Simulated Adversarial Security Tests**: All AI security probing vectors (prompt injections, jailbreaks, data probing) are safe, non-destructive simulated tests executed within controlled test harness environments. No live exploitation or unauthorized network scanning is performed.
 > 3. **Illustrative Financial & Forecast Models**: Compliance forecast curves and financial liability figures are illustrative estimation models for research and demonstration purposes.
 > 4. **Human Review Requirement**: Real-world enterprise production deployments require manual human-in-the-loop review by qualified cybersecurity and legal governance professionals.
+> 5. **Integrity Checksum vs PKI Signature**: Audit clearance hashes (`hasher.py`) provide deterministic SHA-256 integrity checksums for tamper detection, not asymmetric PKI/RSA digital signatures.
+> 6. **Login Brute-Force Protection**: `/auth/login` and the Streamlit login form enforce a sliding-window temporary rate limit (5 failures per 60s triggers a temporary 120s HTTP `429` cooldown, without permanently locking accounts).
 
 ---
 

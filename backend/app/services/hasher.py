@@ -12,7 +12,8 @@ def generate_sha256_hash(data: str) -> str:
 
 def generate_certificate_hash(audit_id: str, org_name: str, compliance_score: int, verdict: str, timestamp: int) -> Dict[str, str]:
     """
-    Creates a tamper-evident cryptographic fingerprint for the audit record.
+    Creates a deterministic SHA-256 tamper-evident integrity fingerprint for the audit record.
+    Note: This is a symmetric integrity checksum (not an asymmetric PKI/RSA signature).
     """
     payload = f"{audit_id}:{org_name}:{compliance_score}:{verdict}:{timestamp}:SENTINEL_AI_CLEARANCE"
     cert_hash = hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -21,5 +22,6 @@ def generate_certificate_hash(audit_id: str, org_name: str, compliance_score: in
         "sha256_hash": cert_hash,
         "verification_payload": payload,
         "verification_status": "CRYPTOGRAPHICALLY_VERIFIED",
-        "algorithm": "SHA-256 / RSA-2048 Equivalent Fingerprint"
+        "algorithm": "SHA-256 Deterministic Integrity Fingerprint (Checksum Only)",
+        "signature_type": "SHA-256 Hash Checksum (Not Asymmetric RSA/PKI Signature)",
     }

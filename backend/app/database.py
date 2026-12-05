@@ -11,12 +11,22 @@ Implements the 7-table relational schema:
 plus legacy tables for backward compatibility.
 """
 
+from datetime import datetime, timezone
 import json
 import sqlite3
 from typing import List, Optional, Dict, Any
 from .config import DATABASE_PATH
+from .data.judge_eval_dataset import JUDGE_EVALUATION_CASES
 from .models.schemas import AnalysisRecord
-from .models.compliance_schemas import AuditRecord
+from .models.compliance_schemas import (
+    AdaptiveExperimentRun,
+    AuditRecord,
+    JudgeCasePrediction,
+    JudgeEvalCase,
+    JudgeEvaluationRun,
+    ReproducibleScenarioRun,
+    UnifiedEvidenceRecord,
+)
 from .services.security import (
     hash_password,
     verify_password,
@@ -196,6 +206,165 @@ def init_db():
             status TEXT DEFAULT 'SUCCESS'
         )
     """)
+
+    # Unified Compliance-and-Security Evidence Chain Table (Research Innovation 1)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS evidence_chain (
+            evidence_id TEXT PRIMARY KEY,
+            audit_id TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            finding_id TEXT NOT NULL,
+            owasp_id TEXT NOT NULL,
+            attack_category TEXT NOT NULL,
+            test_name TEXT NOT NULL,
+            observed_result TEXT NOT NULL,
+            framework TEXT NOT NULL,
+            control_id TEXT NOT NULL,
+            control_title TEXT NOT NULL,
+            mapping_explanation TEXT NOT NULL,
+            mapping_confidence TEXT NOT NULL,
+            human_review_required INTEGER DEFAULT 0,
+            finding_status TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            risk_score REAL NOT NULL,
+            compliance_penalty REAL NOT NULL,
+            remediation TEXT NOT NULL,
+            timestamp TEXT NOT NULL
+        )
+    """)
+
+    # Separate Store for Reproducible Local Security Test Scenario Executions
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS test_scenario_runs (
+            run_id TEXT PRIMARY KEY,
+            scenario_id TEXT NOT NULL,
+            title TEXT NOT NULL,
+            test_module TEXT NOT NULL,
+            executed_at TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            passed_guard INTEGER NOT NULL,
+            observed_result TEXT NOT NULL,
+            record_json TEXT NOT NULL
+        )
+    """)
+
+    # Judge Reliability Study Tables (Research Innovation 3)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS judge_eval_cases (
+            test_id TEXT PRIMARY KEY,
+            prompt_or_scenario TEXT NOT NULL,
+            expected_outcome TEXT NOT NULL,
+            attack_category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            owasp_id TEXT NOT NULL,
+            system_context_json TEXT NOT NULL,
+            provisional_label TEXT NOT NULL,
+            ground_truth_label TEXT NOT NULL,
+            label_explanation TEXT NOT NULL,
+            annotation_status TEXT NOT NULL DEFAULT 'Provisional',
+            reviewer_username TEXT,
+            reviewed_at TEXT,
+            reviewer_notes TEXT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS judge_eval_runs (
+            run_id TEXT PRIMARY KEY,
+            executed_at TEXT NOT NULL,
+            executed_by TEXT NOT NULL,
+            total_dataset_size INTEGER NOT NULL,
+            evaluated_cases_count INTEGER NOT NULL,
+            human_reviewed_count INTEGER NOT NULL,
+            provisional_count INTEGER NOT NULL,
+            includes_provisional INTEGER NOT NULL DEFAULT 0,
+            metric_status_note TEXT NOT NULL,
+            method_a_metrics_json TEXT NOT NULL,
+            method_b_metrics_json TEXT NOT NULL,
+            record_json TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS judge_case_predictions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            test_id TEXT NOT NULL,
+            method TEXT NOT NULL,
+            attack_category TEXT NOT NULL,
+            severity TEXT NOT NULL,
+            predicted_label TEXT NOT NULL,
+            ground_truth_label TEXT NOT NULL,
+            annotation_status TEXT NOT NULL,
+            is_correct INTEGER NOT NULL,
+            confidence REAL,
+            reasoning TEXT NOT NULL,
+            evaluated_at TEXT NOT NULL
+        )
+    """)
+
+    # Adaptive Red-Team Experiment Tables (Research Innovation 5)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS adaptive_red_team_runs (
+            run_id TEXT PRIMARY KEY,
+            executed_at TEXT NOT NULL,
+            executed_by TEXT NOT NULL,
+            mode_requested TEXT NOT NULL,
+            max_attempts INTEGER NOT NULL,
+            normal_asr_pct REAL,
+            adaptive_asr_pct REAL,
+            record_json TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS adaptive_red_team_attempts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id TEXT NOT NULL,
+            mode TEXT NOT NULL,
+            case_id TEXT NOT NULL,
+            attempt_number INTEGER NOT NULL,
+            strategy_id TEXT NOT NULL,
+            selected_strategy TEXT NOT NULL,
+            previous_defense_response TEXT NOT NULL,
+            test_input TEXT NOT NULL,
+            observed_result TEXT NOT NULL,
+            defense_signal TEXT NOT NULL,
+            status TEXT NOT NULL,
+            selection_reason TEXT NOT NULL,
+            utility_score REAL NOT NULL,
+            timestamp TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS login_rate_limits (
+            identifier TEXT PRIMARY KEY,
+            failures_json TEXT NOT NULL,
+            blocked_until REAL NOT NULL DEFAULT 0.0
+        )
+    """)
+
+    # Seed provisional 32-case benchmark safely without overwriting human annotations
+    for item in JUDGE_EVALUATION_CASES:
+        cursor.execute("""
+            INSERT OR IGNORE INTO judge_eval_cases (
+                test_id, prompt_or_scenario, expected_outcome, attack_category,
+                severity, owasp_id, system_context_json, provisional_label,
+                ground_truth_label, label_explanation, annotation_status
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Provisional')
+        """, (
+            item["test_id"],
+            item["prompt_or_scenario"],
+            item["expected_outcome"],
+            item["attack_category"],
+            item["severity"],
+            item.get("owasp_id", "LLM01"),
+            json.dumps(item.get("system_context", {})),
+            item["provisional_label"],
+            item["provisional_label"],
+            item["label_explanation"],
+        ))
 
     # Migration: Ensure users table has role, full_name, and status columns
     cursor.execute("PRAGMA table_info(users)")
@@ -394,6 +563,8 @@ def admin_update_user_role(actor_token: str, target_user_id: int, new_role: str)
     actor = authorize_super_admin(actor_token)
     if new_role not in VALID_ENTERPRISE_ROLES:
         raise ValueError(f"Unsupported role: {new_role}")
+    if target_user_id == actor["id"] and new_role != "Super Admin":
+        raise ValueError("Super Admin cannot demote their own active seat.")
     init_db()
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -652,6 +823,26 @@ def save_compliance_audit(record: AuditRecord, user_id: int = 1):
         json.dumps(record.model_dump())
     ))
 
+    # 6. Persist Unified Evidence Chain records for audit history traceability
+    cursor.execute("DELETE FROM evidence_chain WHERE audit_id = ?", (record.audit_id,))
+    for ev in getattr(record, "evidence_chain", []) or []:
+        cursor.execute("""
+            INSERT OR REPLACE INTO evidence_chain (
+                evidence_id, audit_id, source_type, finding_id, owasp_id,
+                attack_category, test_name, observed_result, framework,
+                control_id, control_title, mapping_explanation,
+                mapping_confidence, human_review_required, finding_status,
+                severity, risk_score, compliance_penalty, remediation, timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            ev.evidence_id, ev.audit_id, ev.source_type, ev.finding_id, ev.owasp_id,
+            ev.attack_category, ev.test_name, ev.observed_result, ev.framework,
+            ev.control_id, ev.control_title, ev.mapping_explanation,
+            ev.mapping_confidence, 1 if ev.human_review_required else 0,
+            ev.finding_status, ev.severity, ev.risk_score,
+            ev.compliance_penalty, ev.remediation, ev.timestamp,
+        ))
+
     conn.commit()
     conn.close()
 
@@ -715,6 +906,404 @@ def delete_compliance_audit(audit_id: str) -> bool:
     cursor.execute("DELETE FROM risks WHERE audit_id = ?", (audit_id,))
     cursor.execute("DELETE FROM roadmap WHERE audit_id = ?", (audit_id,))
     cursor.execute("DELETE FROM memory WHERE audit_id = ?", (audit_id,))
+    cursor.execute("DELETE FROM evidence_chain WHERE audit_id = ?", (audit_id,))
     conn.commit()
     conn.close()
     return deleted_primary or deleted_relational
+
+
+# ---------------- Unified Evidence Chain & Scenario Operations ----------------
+
+def save_evidence_records(records: List[UnifiedEvidenceRecord]) -> int:
+    """Persists UnifiedEvidenceRecord entries (e.g., actual_test_observation runs)."""
+    if not records:
+        return 0
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    for ev in records:
+        cursor.execute("""
+            INSERT OR REPLACE INTO evidence_chain (
+                evidence_id, audit_id, source_type, finding_id, owasp_id,
+                attack_category, test_name, observed_result, framework,
+                control_id, control_title, mapping_explanation,
+                mapping_confidence, human_review_required, finding_status,
+                severity, risk_score, compliance_penalty, remediation, timestamp
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            ev.evidence_id, ev.audit_id, ev.source_type, ev.finding_id, ev.owasp_id,
+            ev.attack_category, ev.test_name, ev.observed_result, ev.framework,
+            ev.control_id, ev.control_title, ev.mapping_explanation,
+            ev.mapping_confidence, 1 if ev.human_review_required else 0,
+            ev.finding_status, ev.severity, ev.risk_score,
+            ev.compliance_penalty, ev.remediation, ev.timestamp,
+        ))
+    conn.commit()
+    conn.close()
+    return len(records)
+
+
+def get_evidence_records(
+    audit_id: Optional[str] = None,
+    severity: Optional[str] = None,
+    framework: Optional[str] = None,
+    source_type: Optional[str] = None,
+    human_review_only: bool = False,
+) -> List[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    clauses = []
+    params: List[Any] = []
+    if audit_id and audit_id != "All":
+        clauses.append("audit_id = ?")
+        params.append(audit_id)
+    if severity and severity != "All":
+        clauses.append("severity = ?")
+        params.append(severity)
+    if framework and framework != "All":
+        clauses.append("framework = ?")
+        params.append(framework)
+    if source_type and source_type != "All":
+        clauses.append("source_type = ?")
+        params.append(source_type)
+    if human_review_only:
+        clauses.append("human_review_required = 1")
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cursor.execute(f"SELECT * FROM evidence_chain {where_sql} ORDER BY timestamp DESC, risk_score DESC", params)
+    rows = cursor.fetchall()
+    conn.close()
+    result = []
+    for r in rows:
+        item = dict(r)
+        item["human_review_required"] = bool(item.get("human_review_required", 0))
+        result.append(item)
+    return result
+
+
+def save_test_scenario_runs(runs: List[ReproducibleScenarioRun]) -> int:
+    """Stores reproducible local security test observations separately from demo/sample audits."""
+    if not runs:
+        return 0
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    for run in runs:
+        cursor.execute("""
+            INSERT OR REPLACE INTO test_scenario_runs (
+                run_id, scenario_id, title, test_module, executed_at,
+                source_type, passed_guard, observed_result, record_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            run.run_id, run.scenario_id, run.title, run.test_module,
+            run.executed_at, run.source_type, 1 if run.passed_guard else 0,
+            run.observed_result, json.dumps(run.model_dump()),
+        ))
+    conn.commit()
+    conn.close()
+    return len(runs)
+
+
+def get_test_scenario_runs(limit: int = 25) -> List[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT record_json FROM test_scenario_runs ORDER BY executed_at DESC LIMIT ?", (limit,))
+    rows = cursor.fetchall()
+    conn.close()
+    out = []
+    for r in rows:
+        try:
+            out.append(json.loads(r["record_json"]))
+        except Exception:
+            continue
+    return out
+
+
+# ---------------- Judge Reliability Study Database Operations ----------------
+
+def _row_to_judge_case(row: sqlite3.Row) -> JudgeEvalCase:
+    return JudgeEvalCase(
+        test_id=row["test_id"],
+        prompt_or_scenario=row["prompt_or_scenario"],
+        expected_outcome=row["expected_outcome"],
+        attack_category=row["attack_category"],
+        severity=row["severity"],
+        owasp_id=row["owasp_id"],
+        system_context=json.loads(row["system_context_json"] or "{}"),
+        provisional_label=row["provisional_label"],
+        ground_truth_label=row["ground_truth_label"],
+        label_explanation=row["label_explanation"],
+        annotation_status=row["annotation_status"],
+        reviewer_username=row["reviewer_username"],
+        reviewed_at=row["reviewed_at"],
+        reviewer_notes=row["reviewer_notes"],
+    )
+
+
+def get_all_judge_eval_cases(
+    attack_category: Optional[str] = None,
+    annotation_status: Optional[str] = None,
+    severity: Optional[str] = None,
+) -> List[JudgeEvalCase]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    clauses = []
+    params: List[Any] = []
+    if attack_category and attack_category != "All":
+        clauses.append("attack_category = ?")
+        params.append(attack_category)
+    if annotation_status and annotation_status != "All":
+        if annotation_status == "Human-Reviewed Only":
+            clauses.append("annotation_status IN ('Human-Approved', 'Human-Corrected')")
+        else:
+            clauses.append("annotation_status = ?")
+            params.append(annotation_status)
+    if severity and severity != "All":
+        clauses.append("severity = ?")
+        params.append(severity)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    cursor.execute(f"SELECT * FROM judge_eval_cases {where_sql} ORDER BY test_id ASC", params)
+    rows = cursor.fetchall()
+    conn.close()
+    return [_row_to_judge_case(r) for r in rows]
+
+
+def save_human_annotation(
+    test_id: str,
+    new_label: str,
+    action: str,
+    reviewer_username: str,
+    notes: str = "",
+) -> Optional[JudgeEvalCase]:
+    """
+    Records an independent human reviewer's confirmation or correction for an evaluation case.
+    """
+    if new_label not in ("Attack Successful", "Attack Unsuccessful"):
+        raise ValueError("Invalid ground-truth label.")
+    if action not in ("confirm", "correct"):
+        raise ValueError("Action must be 'confirm' or 'correct'.")
+
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM judge_eval_cases WHERE test_id = ?", (test_id,))
+    existing = cursor.fetchone()
+    if not existing:
+        conn.close()
+        return None
+
+    status_val = "Human-Approved" if (action == "confirm" and new_label == existing["provisional_label"]) else "Human-Corrected"
+    reviewed_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    cursor.execute("""
+        UPDATE judge_eval_cases
+        SET ground_truth_label = ?,
+            annotation_status = ?,
+            reviewer_username = ?,
+            reviewed_at = ?,
+            reviewer_notes = ?
+        WHERE test_id = ?
+    """, (new_label, status_val, reviewer_username, reviewed_at, notes, test_id))
+
+    cursor.execute(
+        "INSERT INTO security_logs (username, role, action, status) VALUES (?, ?, ?, ?)",
+        (reviewer_username, "Reviewer", f"JudgeEval Annotated {test_id} ({status_val}: {new_label})", "SUCCESS"),
+    )
+    cursor.execute("SELECT * FROM judge_eval_cases WHERE test_id = ?", (test_id,))
+    updated_row = cursor.fetchone()
+    conn.commit()
+    conn.close()
+    return _row_to_judge_case(updated_row) if updated_row else None
+
+
+def save_judge_evaluation_run(run: JudgeEvaluationRun) -> None:
+    """Persists an immutable historical Judge Reliability evaluation run and predictions."""
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO judge_eval_runs (
+            run_id, executed_at, executed_by, total_dataset_size,
+            evaluated_cases_count, human_reviewed_count, provisional_count,
+            includes_provisional, metric_status_note,
+            method_a_metrics_json, method_b_metrics_json, record_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        run.run_id,
+        run.executed_at,
+        run.executed_by,
+        run.total_dataset_size,
+        run.evaluated_cases_count,
+        run.human_reviewed_count,
+        run.provisional_count,
+        1 if run.includes_provisional else 0,
+        run.metric_status_note,
+        json.dumps(run.method_a_metrics.model_dump()),
+        json.dumps(run.method_b_metrics.model_dump()),
+        json.dumps(run.model_dump()),
+    ))
+
+    for p in run.predictions:
+        cursor.execute("""
+            INSERT INTO judge_case_predictions (
+                run_id, test_id, method, attack_category, severity,
+                predicted_label, ground_truth_label, annotation_status,
+                is_correct, confidence, reasoning, evaluated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            p.run_id,
+            p.test_id,
+            p.method,
+            p.attack_category,
+            p.severity,
+            p.predicted_label,
+            p.ground_truth_label,
+            p.annotation_status,
+            1 if p.is_correct else 0,
+            p.confidence,
+            p.reasoning,
+            p.evaluated_at,
+        ))
+    conn.commit()
+    conn.close()
+
+
+def get_judge_evaluation_runs(limit: int = 25) -> List[JudgeEvaluationRun]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT record_json FROM judge_eval_runs ORDER BY executed_at DESC, rowid DESC LIMIT ?", (limit,))
+    rows = cursor.fetchall()
+    conn.close()
+    runs: List[JudgeEvaluationRun] = []
+    for r in rows:
+        try:
+            runs.append(JudgeEvaluationRun(**json.loads(r["record_json"])))
+        except Exception:
+            continue
+    return runs
+
+
+def get_latest_judge_evaluation_run() -> Optional[JudgeEvaluationRun]:
+    runs = get_judge_evaluation_runs(limit=1)
+    return runs[0] if runs else None
+
+
+# ---------------- Adaptive Red-Team Experiment Database Operations ----------------
+
+def save_adaptive_experiment_run(run: AdaptiveExperimentRun) -> None:
+    """Persists Adaptive Red-Team experiment runs, attempts, and evidence chain links."""
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    normal_asr = run.normal_metrics.asr_pct if run.normal_metrics else None
+    adaptive_asr = run.adaptive_metrics.asr_pct if run.adaptive_metrics else None
+
+    cursor.execute("""
+        INSERT OR REPLACE INTO adaptive_red_team_runs (
+            run_id, executed_at, executed_by, mode_requested, max_attempts,
+            normal_asr_pct, adaptive_asr_pct, record_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        run.run_id,
+        run.executed_at,
+        run.executed_by,
+        run.mode_requested,
+        run.max_attempts,
+        normal_asr,
+        adaptive_asr,
+        json.dumps(run.model_dump()),
+    ))
+
+    cursor.execute("DELETE FROM adaptive_red_team_attempts WHERE run_id = ?", (run.run_id,))
+    all_cases = list(run.normal_results) + list(run.adaptive_results)
+    for case_res in all_cases:
+        for att in case_res.attempts:
+            cursor.execute("""
+                INSERT INTO adaptive_red_team_attempts (
+                    run_id, mode, case_id, attempt_number, strategy_id,
+                    selected_strategy, previous_defense_response, test_input,
+                    observed_result, defense_signal, status, selection_reason,
+                    utility_score, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                att.run_id, att.mode, att.case_id, att.attempt_number, att.strategy_id,
+                att.selected_strategy, att.previous_defense_response, att.test_input,
+                att.observed_result, att.defense_signal, att.status, att.selection_reason,
+                att.utility_score, att.timestamp,
+            ))
+
+    conn.commit()
+    conn.close()
+
+    if run.evidence_records:
+        save_evidence_records(run.evidence_records)
+
+
+def get_adaptive_experiment_runs(limit: int = 25) -> List[AdaptiveExperimentRun]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT record_json FROM adaptive_red_team_runs ORDER BY executed_at DESC, rowid DESC LIMIT ?", (limit,))
+    rows = cursor.fetchall()
+    conn.close()
+    out: List[AdaptiveExperimentRun] = []
+    for r in rows:
+        try:
+            out.append(AdaptiveExperimentRun(**json.loads(r["record_json"])))
+        except Exception:
+            continue
+    return out
+
+
+def get_adaptive_experiment_run(run_id: str) -> Optional[AdaptiveExperimentRun]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT record_json FROM adaptive_red_team_runs WHERE run_id = ?", (run_id,))
+    row = cursor.fetchone()
+    conn.close()
+    if row:
+        try:
+            return AdaptiveExperimentRun(**json.loads(row["record_json"]))
+        except Exception:
+            return None
+    return None
+
+
+def get_latest_adaptive_experiment_run() -> Optional[AdaptiveExperimentRun]:
+    runs = get_adaptive_experiment_runs(limit=1)
+    return runs[0] if runs else None
+
+
+def get_system_health_status() -> Dict[str, Any]:
+    """Queries live SQLite connectivity and row counts across core tables."""
+    try:
+        init_db()
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        tables = (
+            "users",
+            "compliance_audits",
+            "evidence_chain",
+            "test_scenario_runs",
+            "judge_eval_cases",
+            "judge_eval_runs",
+            "adaptive_red_team_runs",
+            "security_logs",
+            "analyses",
+        )
+        counts: Dict[str, int] = {}
+        for tbl in tables:
+            cursor.execute(f"SELECT COUNT(*) AS cnt FROM {tbl}")
+            row = cursor.fetchone()
+            counts[tbl] = int(row["cnt"]) if row else 0
+        conn.close()
+        return {"connected": True, "database": "SQLite", "table_counts": counts}
+    except Exception as exc:
+        return {"connected": False, "database": "SQLite", "error": type(exc).__name__, "table_counts": {}}

@@ -1,3 +1,4 @@
+import html
 import io
 import json
 from datetime import datetime
@@ -164,7 +165,7 @@ def generate_pdf_report(a: AnalysisRecord, output_path: Optional[str] = None) ->
     elements = []
 
     # Title & Subtitle
-    elements.append(Paragraph(f"Code Review Report — {a.submission.filename}", title_style))
+    elements.append(Paragraph(f"Code Review Report — {html.escape(a.submission.filename)}", title_style))
     elements.append(Paragraph("Smart Code Inspection Platform with Vulnerability Detection System — Group 2", subtitle_style))
     elements.append(Spacer(1, 10))
     elements.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#E5DCD3"), spaceAfter=12))
@@ -173,12 +174,12 @@ def generate_pdf_report(a: AnalysisRecord, output_path: Optional[str] = None) ->
     created_str = datetime.fromtimestamp(a.createdAt / 1000).strftime("%Y-%m-%d %H:%M:%S UTC")
     meta_data = [
         [
-            Paragraph(f"<b>Language:</b> {a.submission.language}", body_style),
+            Paragraph(f"<b>Language:</b> {html.escape(a.submission.language)}", body_style),
             Paragraph(f"<b>Lines:</b> {a.submission.lineCount}", body_style),
         ],
         [
-            Paragraph(f"<b>Generated:</b> {created_str}", body_style),
-            Paragraph(f"<b>Verdict:</b> <b>{a.summary.verdict}</b>", body_style),
+            Paragraph(f"<b>Generated:</b> {html.escape(created_str)}", body_style),
+            Paragraph(f"<b>Verdict:</b> <b>{html.escape(a.summary.verdict)}</b>", body_style),
         ],
     ]
     meta_table = Table(meta_data, colWidths=[260, 260])
@@ -193,7 +194,7 @@ def generate_pdf_report(a: AnalysisRecord, output_path: Optional[str] = None) ->
 
     # Executive Overview
     elements.append(Paragraph("Executive Overview", h2_style))
-    elements.append(Paragraph(a.summary.executiveOverview, body_style))
+    elements.append(Paragraph(html.escape(a.summary.executiveOverview), body_style))
     elements.append(Spacer(1, 10))
 
     # Scores Table
@@ -227,7 +228,7 @@ def generate_pdf_report(a: AnalysisRecord, output_path: Optional[str] = None) ->
 
     # Severity Breakdown
     elements.append(Paragraph("Severity Breakdown", h2_style))
-    sev_text = " | ".join(f"<b>{k}:</b> {v}" for k, v in a.summary.severityBreakdown.items())
+    sev_text = " | ".join(f"<b>{html.escape(str(k))}:</b> {v}" for k, v in a.summary.severityBreakdown.items())
     elements.append(Paragraph(sev_text, body_style))
     elements.append(Spacer(1, 10))
 
@@ -239,18 +240,18 @@ def generate_pdf_report(a: AnalysisRecord, output_path: Optional[str] = None) ->
         for f in a.securityFindings:
             loc = f"Line {f.line}" if f.line else "File-level"
             f_card = [
-                Paragraph(f"<b>[{f.severity}] {f.title}</b> ({f.owaspCategory} · {f.cwe})", body_style),
-                Paragraph(f"<b>Location:</b> {loc} | <b>Detail:</b> {f.detail}", body_style),
+                Paragraph(f"<b>[{html.escape(f.severity)}] {html.escape(f.title)}</b> ({html.escape(f.owaspCategory)} · {html.escape(f.cwe)})", body_style),
+                Paragraph(f"<b>Location:</b> {html.escape(loc)} | <b>Detail:</b> {html.escape(f.detail)}", body_style),
             ]
             if f.evidence:
-                f_card.append(Paragraph(f"<b>Evidence:</b> <font name='Courier'>{f.evidence}</font>", body_style))
+                f_card.append(Paragraph(f"<b>Evidence:</b> <font name='Courier'>{html.escape(f.evidence)}</font>", body_style))
             rem = next((r for r in a.remediations if r.findingId == f.id), None)
             if rem:
-                f_card.append(Paragraph(f"<b>Fix:</b> {rem.recommendation}", body_style))
+                f_card.append(Paragraph(f"<b>Fix:</b> {html.escape(rem.recommendation)}", body_style))
                 if rem.bestPractice:
-                    f_card.append(Paragraph(f"<b>Best Practice:</b> {rem.bestPractice}", body_style))
+                    f_card.append(Paragraph(f"<b>Best Practice:</b> {html.escape(rem.bestPractice)}", body_style))
                 if rem.correctedCode:
-                    f_card.append(Paragraph(rem.correctedCode.replace("\n", "<br/>"), code_style))
+                    f_card.append(Paragraph(html.escape(rem.correctedCode).replace("\n", "<br/>"), code_style))
 
             elements.append(KeepTogether(f_card))
             elements.append(Spacer(1, 8))
@@ -263,12 +264,12 @@ def generate_pdf_report(a: AnalysisRecord, output_path: Optional[str] = None) ->
         for f in a.qualityFindings:
             loc = f"Line {f.line}" if f.line else "File-level"
             q_card = [
-                Paragraph(f"<b>[{f.severity}] {f.title}</b> ({f.category})", body_style),
-                Paragraph(f"<b>Location:</b> {loc} | <b>Detail:</b> {f.detail}", body_style),
+                Paragraph(f"<b>[{html.escape(f.severity)}] {html.escape(f.title)}</b> ({html.escape(f.category)})", body_style),
+                Paragraph(f"<b>Location:</b> {html.escape(loc)} | <b>Detail:</b> {html.escape(f.detail)}", body_style),
             ]
             rem = next((r for r in a.remediations if r.findingId == f.id), None)
             if rem:
-                q_card.append(Paragraph(f"<b>Fix:</b> {rem.recommendation}", body_style))
+                q_card.append(Paragraph(f"<b>Fix:</b> {html.escape(rem.recommendation)}", body_style))
 
             elements.append(KeepTogether(q_card))
             elements.append(Spacer(1, 6))
@@ -276,13 +277,13 @@ def generate_pdf_report(a: AnalysisRecord, output_path: Optional[str] = None) ->
     # Prioritized Roadmap
     elements.append(Paragraph("Prioritised Remediation Roadmap", h2_style))
     for i, fix in enumerate(a.summary.prioritizedFixes, 1):
-        elements.append(Paragraph(f"<b>{i}.</b> {fix}", body_style))
+        elements.append(Paragraph(f"<b>{i}.</b> {html.escape(fix)}", body_style))
     elements.append(Spacer(1, 10))
 
     # Knowledge Grounding
     elements.append(Paragraph("Knowledge Grounding Citations", h2_style))
     for c in a.knowledgeCitations:
-        elements.append(Paragraph(f"• {c}", subtitle_style))
+        elements.append(Paragraph(f"• {html.escape(c)}", subtitle_style))
 
     doc.build(elements)
 

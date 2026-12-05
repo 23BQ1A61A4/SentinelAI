@@ -12,9 +12,20 @@ const SUGGESTIONS = [
 ];
 
 async function initAssistant() {
+  await ensureAuthenticated();
   const container = document.getElementById("chat-messages");
   const suggestionsContainer = document.getElementById("suggestions-chips");
   const current = await getCurrentAnalysis();
+
+  if (isReadOnlyAuditor()) {
+    const input = document.getElementById("chat-input");
+    const submitBtn = document.querySelector("#chat-form button[type='submit']");
+    if (input) {
+      input.disabled = true;
+      input.placeholder = "Read-only External Auditor role: interactive copilot queries disabled.";
+    }
+    if (submitBtn) submitBtn.disabled = true;
+  }
 
   const contextNote = document.getElementById("assistant-context-note");
   if (contextNote) {
@@ -128,21 +139,27 @@ async function sendQuestion() {
     analysisContext = `File ${current.submission.filename} (${current.submission.language}). Verdict: ${current.summary.verdict}. Security findings: ${current.securityFindings.map(f => f.title).join(", ")}.`;
   }
 
-  const apiKey = localStorage.getItem("sentinel_gemini_api_key") || undefined;
+  const apiKey = localStorage.getItem("sentinel_gemini_api_key") || "";
 
   try {
-    const res = await fetch("/api/chat", {
+    const reqHeaders = { "Content-Type": "application/json" };
+    if (apiKey.trim()) {
+      reqHeaders["X-Gemini-Api-Key"] = apiKey.trim();
+    }
+    const res = await authFetch("/api/chat", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: reqHeaders,
       body: JSON.stringify({
         question,
         history: chatHistory.slice(-8).map(m => ({ role: m.role, content: m.content })),
         analysisContext,
-        apiKey,
       }),
     });
 
-    if (!res.ok) throw new Error("Assistant response failed");
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      throw new Error(err.detail || "Assistant response failed");
+    }
     const data = await res.json();
 
     chatHistory.push({
@@ -220,13 +237,6 @@ function formatMessageMarkdown(text) {
   formatted = formatted.replace(/\*\*(.*?)\*\*/g, "<b>$1</b>");
   formatted = formatted.replace(/\n\n/g, "<br/><br/>").replace(/\n/g, "<br/>");
   return formatted;
-}
-
-function escapeHtml(str) {
-  return str
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
 }
 
 document.addEventListener("DOMContentLoaded", initAssistant);

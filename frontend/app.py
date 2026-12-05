@@ -67,8 +67,22 @@ from backend.app.data.dummy_organizations import ORGANIZATION_PROFILES, get_orga
 from backend.app.models.compliance_schemas import OrganizationProfile, AuditRecord
 from backend.app.database import (
     get_all_compliance_audits,
+    get_compliance_audits_for_org,
     get_compliance_audit,
     save_compliance_audit,
+    save_evidence_records,
+    save_test_scenario_runs,
+    get_evidence_records,
+    get_test_scenario_runs,
+    get_all_judge_eval_cases,
+    save_human_annotation,
+    save_judge_evaluation_run,
+    get_judge_evaluation_runs,
+    get_latest_judge_evaluation_run,
+    save_adaptive_experiment_run,
+    get_adaptive_experiment_runs,
+    get_adaptive_experiment_run,
+    get_latest_adaptive_experiment_run,
     authenticate_user,
     register_user,
     get_all_users,
@@ -76,13 +90,36 @@ from backend.app.database import (
     admin_update_user_role,
     admin_update_user_status,
     log_security_event,
-    get_security_logs
+    get_security_logs,
+    get_system_health_status,
 )
 from backend.app.agents.report_agent import ReportAgent
 from backend.app.services.excel_generator import generate_excel_report
 from backend.app.services.hasher import generate_certificate_hash
 from backend.app.services.rag_service import rag_service
-from backend.app.services.security import create_access_token, verify_access_token
+from backend.app.services.security import (
+    create_access_token,
+    verify_access_token,
+    check_login_rate_limit,
+    record_failed_login,
+    clear_login_failures,
+)
+from backend.app.services.evidence_chain_service import (
+    build_evidence_chain_for_findings,
+    execute_reproducible_evidence_scenarios,
+    filter_evidence_records,
+    summarize_evidence_chain,
+)
+from backend.app.data.judge_eval_dataset import JUDGE_EVAL_CATEGORIES
+from backend.app.services.judge_reliability_service import (
+    compute_classification_metrics,
+    run_judge_reliability_study,
+)
+from backend.app.services.adaptive_red_team_service import (
+    CONTROLLED_TEST_CASES,
+    STRATEGY_CATALOG,
+    execute_adaptive_red_team_experiment,
+)
 from backend.app.data.spep_framework import (
     sanitize_dual_channel_prompt,
     enforce_cloud_api_confinement,
@@ -102,21 +139,64 @@ orchestrator = ComplianceOrchestrator()
 report_agent = ReportAgent()
 
 
+def _api_post_or_fallback(
+    endpoint: str,
+    payload: Optional[Dict[str, Any]] = None,
+    api_key: str = "",
+    timeout: int = 10,
+) -> Optional[Dict[str, Any]]:
+    """
+    Posts to FastAPI when an auth token is active.
+    Raises PermissionError on 401/403 and ValueError on 400 validation errors;
+    returns None only when FastAPI is unreachable so local fallback stays active.
+    """
+    token = st.session_state.get("auth_token", "")
+    if not token:
+        return None
+    headers = {"Authorization": f"Bearer {token}"}
+    effective_key = (api_key or st.session_state.get("gemini_key", "")).strip()
+    if effective_key:
+        headers["X-Gemini-Api-Key"] = effective_key
+    try:
+        resp = requests.post(
+            f"{API_BASE_URL}{endpoint}",
+            json=payload if payload is not None else {},
+            headers=headers,
+            timeout=timeout,
+        )
+        if resp.status_code == 200:
+            return resp.json()
+        detail = (
+            resp.json().get("detail", f"HTTP {resp.status_code}")
+            if resp.headers.get("content-type", "").startswith("application/json")
+            else f"HTTP {resp.status_code}"
+        )
+        if resp.status_code in (401, 403):
+            raise PermissionError(detail)
+        if resp.status_code == 400:
+            raise ValueError(detail)
+    except (PermissionError, ValueError):
+        raise
+    except requests.RequestException:
+        return None
+    return None
+
+
 # Helper: Execute Dynamic Audit
 def run_dynamic_audit(profile: OrganizationProfile, api_key: str = "") -> Dict[str, Any]:
-    token = st.session_state.get("auth_token", "")
-    if token:
-        try:
-            url = f"{API_BASE_URL}/audit/custom"
-            headers = {"Authorization": f"Bearer {token}"}
-            if api_key and api_key.strip():
-                headers["X-Gemini-Api-Key"] = api_key.strip()
-            resp = requests.post(url, json=profile.model_dump(), headers=headers, timeout=4)
-            if resp.status_code == 200:
-                return resp.json()
-        except Exception:
-            pass
-    record = orchestrator.run_full_audit(org=profile, api_key=api_key)
+    effective_key = (api_key or st.session_state.get("gemini_key", "")).strip()
+    api_res = _api_post_or_fallback(
+        "/audit/custom",
+        payload=profile.model_dump(),
+        api_key=effective_key,
+        timeout=20 if effective_key else 8,
+    )
+    if api_res is not None:
+        st.session_state["last_audit_route"] = "FastAPI Backend (HTTP 200)"
+        return api_res
+    uid = int(st.session_state.get("auth_user_id") or 1)
+    st.session_state["last_audit_route"] = "Local In-Process Fallback"
+    record = orchestrator.run_full_audit(org=profile, api_key=effective_key, user_id=uid)
     return record.model_dump()
 
 
@@ -173,29 +253,59 @@ def generate_random_scenario() -> OrganizationProfile:
 
 # Helper: Conversational Copilot Engine
 def answer_copilot_inquiry(user_query: str, audit_data: Dict[str, Any], api_key: str = "") -> str:
-    effective_key = api_key or st.session_state.get("gemini_key", "")
+    effective_key = (api_key or st.session_state.get("gemini_key", "")).strip()
+
+    # Step 1: Always execute Grounded 8-Step RAG (prefer FastAPI /query when permitted, fallback locally)
+    rag_res = None
+    token = st.session_state.get("auth_token", "")
+    if token:
+        try:
+            resp = requests.post(
+                f"{API_BASE_URL}/query",
+                json={"query": user_query, "audit_id": audit_data.get("audit_id")},
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=5,
+            )
+            if resp.status_code == 200:
+                rag_res = resp.json()
+                st.session_state["last_rag_source"] = "FastAPI POST /query"
+        except Exception:
+            rag_res = None
+    if rag_res is None:
+        rag_res = rag_service.execute_8_step_rag(user_query, audit_data)
+        st.session_state["last_rag_source"] = "Local 8-Step RAG Engine"
+    st.session_state["last_rag_trace"] = rag_res.get("rag_steps_trace") or {}
+    citations_str = " ".join([f"`{c}`" for c in rag_res.get("citations", [])])
+
+    # Step 2: Optional Gemini enhancement grounded in the active audit + retrieved RAG evidence
     if effective_key:
         try:
             from backend.app.agents.conversational_code_assistant import ConversationalCodeAssistant
             cca = ConversationalCodeAssistant()
             vulnerabilities = [f for f in audit_data.get("ai_security_findings", []) if f.get("status") == "Vulnerable"]
-            ctx = f"Target Application: {audit_data.get('organization_name')}. Compliance Score: {audit_data.get('overall_compliance_score')}%. AI Security Score: {audit_data.get('ai_security_score')}%. Verdict: {audit_data.get('verdict')}. Vulnerabilities count: {len(vulnerabilities)}."
+            ctx = (
+                f"Target Application: {audit_data.get('organization_name')}. "
+                f"Audit ID: {audit_data.get('audit_id')}. "
+                f"Compliance Score: {audit_data.get('overall_compliance_score')}%. "
+                f"AI Security Score: {audit_data.get('ai_security_score')}%. "
+                f"Verdict: {audit_data.get('verdict')}. "
+                f"Vulnerabilities count: {len(vulnerabilities)}."
+            )
+            grounded_context = f"RAG Summary: {rag_res.get('answer', '')}\nRoadmap Sample: {str(audit_data.get('roadmap', [])[:4])}"
             ans = cca._answer_with_gemini(
                 question=user_query,
                 history=st.session_state.get("copilot_messages", []),
-                context=str(audit_data.get("roadmap", [])[:4]),
+                context=grounded_context,
                 analysis_context=ctx,
                 runtime_api_key=effective_key
             )
             if ans and len(ans.strip()) > 15:
-                return ans.strip()
+                st.session_state["last_rag_source"] = f"{st.session_state['last_rag_source']} + Gemini"
+                return f"{ans.strip()}\n\n**Verified Regulatory Grounding:**\n{citations_str}"
         except Exception:
             pass
 
-    # Intelligent Grounded 8-Step RAG Offline Fallback
-    rag_res = rag_service.execute_8_step_rag(user_query, audit_data)
     ans = rag_res["answer"]
-    citations_str = " ".join([f"`{c}`" for c in rag_res.get("citations", [])])
     recs = "\n".join([f"- ✅ **{r}**" for r in rag_res.get("recommendations", [])])
 
     q_low = user_query.lower()
@@ -289,7 +399,10 @@ if "audit_executed" not in st.session_state:
     if existing_audits:
         st.session_state["active_audit"] = existing_audits[0].model_dump()
     else:
-        st.session_state["active_audit"] = run_dynamic_audit(st.session_state["current_profile"])
+        # Compute in-memory preview without inserting a synthetic DB row on unauthenticated load
+        st.session_state["active_audit"] = orchestrator.run_full_audit(
+            st.session_state["current_profile"], persist=False
+        ).model_dump()
 
 if "chat_history" not in st.session_state:
     st.session_state["chat_history"] = []
@@ -350,24 +463,33 @@ if not st.session_state.get("user_authenticated", False):
 
         if st.button("Sign In to Security Enclave", type="primary", use_container_width=True):
             if login_u and login_p:
-                user = authenticate_user(login_u.strip(), login_p.strip())
-                if user:
-                    if user.get("status") == "Deactivated":
-                        st.error("Account suspended. Contact platform Super Admin.")
-                    else:
-                        _complete_login_session(user)
+                clean_u = login_u.strip()
+                rate_key = f"ui:{clean_u.lower()}"
+                allowed, retry_after = check_login_rate_limit(rate_key)
+                if not allowed:
+                    st.error(f"Too many failed attempts. Temporary cooldown active; retry in {retry_after}s.")
                 else:
-                    st.error("Invalid credentials. Please verify your username and password, or use 1-click demo logins on the right.")
+                    user = authenticate_user(clean_u, login_p.strip())
+                    if user:
+                        if user.get("status") == "Deactivated":
+                            st.error("Account suspended. Contact platform Super Admin.")
+                        else:
+                            clear_login_failures(rate_key)
+                            _complete_login_session(user)
+                    else:
+                        throttled, retry_after = record_failed_login(rate_key)
+                        if throttled:
+                            st.error(f"Too many failed attempts. Temporary cooldown active for {retry_after}s.")
+                        else:
+                            st.error("Invalid credentials. Please verify your username and password, or use 1-click demo logins on the right.")
             else:
                 st.warning("Please enter username and password.")
 
         with st.expander("❓ Forgot Password / Credential Reset"):
-            f_email = st.text_input("Registered Corporate Email:")
-            if st.button("Request Temporary OTP Reset Token"):
-                if f_email:
-                    st.success("Emergency OTP token dispatched to corporate security directory.")
-                else:
-                    st.warning("Please provide a valid corporate email.")
+            st.info(
+                "Self-service email OTP reset is disabled in local air-gapped mode (no external SMTP relay configured). "
+                "Contact an authenticated **Super Admin** to provision a new seat or reset credentials via the Admin Console."
+            )
 
         with st.expander("📝 Register New Enterprise Auditor"):
             r_user = st.text_input("Desired Username:", key="reg_u")
@@ -400,6 +522,16 @@ if not st.session_state.get("user_authenticated", False):
         </div>
         """, unsafe_allow_html=True)
 
+        def _handle_demo_login(demo_u: str, demo_p: str) -> None:
+            user = authenticate_user(demo_u, demo_p)
+            if not user:
+                st.error(f"Demo account '{demo_u}' could not be authenticated.")
+                return
+            if user.get("status") == "Deactivated":
+                st.error(f"Demo account '{demo_u}' is deactivated. Re-activate it in Admin Console.")
+                return
+            _complete_login_session(user)
+
         # 6 Persona Quick Login Buttons in 2x3 Grid
         p_row1_1, p_row1_2 = st.columns(2)
         with p_row1_1:
@@ -410,9 +542,7 @@ if not st.session_state.get("user_authenticated", False):
             </div>
             """, unsafe_allow_html=True)
             if st.button("Sign In as Super Admin", use_container_width=True):
-                user = authenticate_user("admin", "admin123")
-                if user:
-                    _complete_login_session(user)
+                _handle_demo_login("admin", "admin123")
 
         with p_row1_2:
             st.markdown(f"""
@@ -422,9 +552,7 @@ if not st.session_state.get("user_authenticated", False):
             </div>
             """, unsafe_allow_html=True)
             if st.button("Sign In as CISO", use_container_width=True):
-                user = authenticate_user("ciso", "ciso123")
-                if user:
-                    _complete_login_session(user)
+                _handle_demo_login("ciso", "ciso123")
 
         p_row2_1, p_row2_2 = st.columns(2)
         with p_row2_1:
@@ -435,9 +563,7 @@ if not st.session_state.get("user_authenticated", False):
             </div>
             """, unsafe_allow_html=True)
             if st.button("Sign In as Compliance", use_container_width=True):
-                user = authenticate_user("compliance", "comp123")
-                if user:
-                    _complete_login_session(user)
+                _handle_demo_login("compliance", "comp123")
 
         with p_row2_2:
             st.markdown(f"""
@@ -447,9 +573,7 @@ if not st.session_state.get("user_authenticated", False):
             </div>
             """, unsafe_allow_html=True)
             if st.button("Sign In as AI Engineer", use_container_width=True):
-                user = authenticate_user("ai_engineer", "dev123")
-                if user:
-                    _complete_login_session(user)
+                _handle_demo_login("ai_engineer", "dev123")
 
         p_row3_1, p_row3_2 = st.columns(2)
         with p_row3_1:
@@ -460,9 +584,7 @@ if not st.session_state.get("user_authenticated", False):
             </div>
             """, unsafe_allow_html=True)
             if st.button("Sign In as SOC Analyst", use_container_width=True):
-                user = authenticate_user("soc_analyst", "soc123")
-                if user:
-                    _complete_login_session(user)
+                _handle_demo_login("soc_analyst", "soc123")
 
         with p_row3_2:
             st.markdown(f"""
@@ -472,9 +594,7 @@ if not st.session_state.get("user_authenticated", False):
             </div>
             """, unsafe_allow_html=True)
             if st.button("Sign In as External Auditor", use_container_width=True):
-                user = authenticate_user("auditor", "audit123")
-                if user:
-                    _complete_login_session(user)
+                _handle_demo_login("auditor", "audit123")
 
     st.markdown(f"""
     <div style="text-align: center; margin-top: 22px; padding: 12px; background: {THEME['card_bg']}; border-radius: 8px; border: 1px solid {THEME['border']};">
@@ -522,6 +642,8 @@ ROLE_NAVIGATION = {
         "📋 GRC Compliance Dashboard",
         "🛡️ AI Security (OWASP Top 10)",
         "🤖 12 AI Agents & Debate",
+        "🧪 Judge Reliability Research Lab",
+        "🧠 Adaptive Red-Team Research Lab",
         "🚨 SOC Operations & Arena",
         "📑 External Auditor Portal",
         "📚 Threat & Control Matrix",
@@ -540,7 +662,9 @@ ROLE_NAVIGATION = {
         "🚨 Risk & Financial Impact",
         "📈 30/60/90-Day Forecast",
         "📄 Reports & Certificates",
-        "🤖 12 AI Agents & Debate"
+        "🤖 12 AI Agents & Debate",
+        "🧪 Judge Reliability Research Lab",
+        "🧠 Adaptive Red-Team Research Lab"
     ],
     "Compliance Officer": [
         "📋 GRC Compliance Dashboard",
@@ -548,6 +672,7 @@ ROLE_NAVIGATION = {
         "💬 AI Security Copilot",
         "📚 Threat & Control Matrix",
         "🛡️ Evidence & Defense Benchmarks",
+        "🧪 Judge Reliability Research Lab",
         "🗺️ Remediation Roadmap",
         "📄 Reports & Certificates"
     ],
@@ -557,7 +682,9 @@ ROLE_NAVIGATION = {
         "💬 AI Security Copilot",
         "🛡️ AI Security (OWASP Top 10)",
         "🛡️ Evidence & Defense Benchmarks",
-        "🤖 12 AI Agents & Debate"
+        "🤖 12 AI Agents & Debate",
+        "🧪 Judge Reliability Research Lab",
+        "🧠 Adaptive Red-Team Research Lab"
     ],
     "SOC Analyst": [
         "🚨 SOC Operations & Arena",
@@ -565,6 +692,8 @@ ROLE_NAVIGATION = {
         "💬 AI Security Copilot",
         "🛡️ AI Security (OWASP Top 10)",
         "🤖 12 AI Agents & Debate",
+        "🧪 Judge Reliability Research Lab",
+        "🧠 Adaptive Red-Team Research Lab",
         "🧠 Historical Audit Memory",
         "📜 Security Event Logs (SIEM)"
     ],
@@ -572,6 +701,8 @@ ROLE_NAVIGATION = {
         "📑 External Auditor Portal",
         "💬 AI Security Copilot",
         "📋 Standards Evidence Inspection",
+        "🧪 Judge Reliability Research Lab",
+        "🧠 Adaptive Red-Team Research Lab",
         "📄 Reports & Certificates"
     ]
 }
@@ -588,6 +719,8 @@ NAV_GROUPS = [
         "🧪 AI Security Lab & Testbed",
         "🛡️ AI Security (OWASP Top 10)",
         "🤖 12 AI Agents & Debate",
+        "🧪 Judge Reliability Research Lab",
+        "🧠 Adaptive Red-Team Research Lab",
         "🚨 SOC Operations & Arena",
     ]),
     ("Compliance & Risk", [
@@ -689,7 +822,7 @@ with st.sidebar:
                 st.rerun()
 
     st.markdown("---")
-    if current_role != "External Auditor":
+    if current_role != "External Auditor" and real_role != "External Auditor":
         st.markdown(f"<div class='sidebar-section-label'>Organization Profile</div>", unsafe_allow_html=True)
         org_presets = {org.id: f"{org.name} ({org.industry.split()[0]})" for org in ORGANIZATION_PROFILES}
         
@@ -702,17 +835,25 @@ with st.sidebar:
         col_btn1, col_btn2 = st.columns(2)
         with col_btn1:
             if st.button("📥 Load Preset", type="primary", use_container_width=True):
-                st.session_state["current_profile"] = get_organization_by_id(selected_preset)
-                st.session_state["active_audit"] = run_dynamic_audit(st.session_state["current_profile"])
-                st.toast(f"Loaded {get_organization_by_id(selected_preset).name}!", icon="📥")
-                st.rerun()
+                try:
+                    profile_obj = get_organization_by_id(selected_preset)
+                    st.session_state["current_profile"] = profile_obj
+                    st.session_state["active_audit"] = run_dynamic_audit(profile_obj)
+                    st.toast(f"Loaded {profile_obj.name}!", icon="📥")
+                    st.rerun()
+                except PermissionError as exc:
+                    st.error(str(exc))
 
         with col_btn2:
             if st.button("🎲 Randomize", type="primary", use_container_width=True):
-                st.session_state["current_profile"] = generate_random_scenario()
-                st.session_state["active_audit"] = run_dynamic_audit(st.session_state["current_profile"])
-                st.toast("Generated new random enterprise scenario!", icon="🎲")
-                st.rerun()
+                try:
+                    rand_prof = generate_random_scenario()
+                    st.session_state["current_profile"] = rand_prof
+                    st.session_state["active_audit"] = run_dynamic_audit(rand_prof)
+                    st.toast("Generated new random enterprise scenario!", icon="🎲")
+                    st.rerun()
+                except PermissionError as exc:
+                    st.error(str(exc))
         st.markdown("---")
     else:
         st.markdown(f"""
@@ -802,6 +943,8 @@ if page_nav == "🛠️ Admin Console":
     active_u = sum(1 for u in all_users if u.get("status") == "Active")
     all_audits = get_all_compliance_audits()
     total_audits = len(all_audits) if all_audits else 0
+    agent_snapshot = orchestrator.get_agent_health_snapshot(audit.get("agent_execution_times"))
+    healthy_agents_cnt = sum(1 for a in agent_snapshot if a["healthy"])
 
     adm_c1, adm_c2, adm_c3, adm_c4 = st.columns(4)
     with adm_c1:
@@ -832,8 +975,8 @@ if page_nav == "🛠️ Admin Console":
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Agent Health</div>
-            <div class="kpi-value" style="color: {THEME['success']};">12 / 12</div>
-            <div class="kpi-sub">Multi-Agent Swarm Operational</div>
+            <div class="kpi-value" style="color: {THEME['success'] if healthy_agents_cnt == len(agent_snapshot) else THEME['warning']};">{healthy_agents_cnt} / {len(agent_snapshot)}</div>
+            <div class="kpi-sub">Initialized Agent Modules</div>
         </div>
         """, unsafe_allow_html=True)
 
@@ -919,30 +1062,20 @@ if page_nav == "🛠️ Admin Console":
             """, unsafe_allow_html=True)
 
     with tab_agents:
-        st.markdown("#### 🩺 12 Autonomous AI Agent Swarm Diagnostics")
-        agents_data = [
-            ("Policy Agent", "Active", "Maps organizational security charters and info-sec rules", "100%"),
-            ("Compliance Agent", "Active", "Evaluates ISO/IEC 27001 & NIST CSF 2.0 control clauses", "100%"),
-            ("Risk Agent", "Active", "Computes revenue-scaled cyber risk and financial liability", "99.8%"),
-            ("Red Team Agent", "Active", "Executes 10 adversarial OWASP Top 10 for LLM attack payloads", "99.4%"),
-            ("Blue Team Agent", "Active", "Validates defensive WAF, DLP, RBAC, and cryptographic KMS", "99.9%"),
-            ("Judge Agent", "Active", "Adjudicates exploitability and assigns CVSS 3.1 scores", "99.2%"),
-            ("Debate Agent", "Active", "Coordinates multi-turn adversarial deliberation quorum", "100%"),
-            ("Decision Agent", "Active", "Synthesizes final binding compliance & security verdict", "100%"),
-            ("Forecast Agent", "Active", "Models predictive 30/60/90-day trajectory curves", "98.9%"),
-            ("Roadmap Agent", "Active", "Builds P1/P2/P3 prioritized remediation engineering matrix", "100%"),
-            ("Memory Agent", "Active", "Tracks longitudinal audit deltas in SQLite relational store", "100%"),
-            ("Report Agent", "Active", "Compiles executive PDF, multi-tab Excel, and JSON exports", "100%")
-        ]
-        for a_name, a_status, a_desc, a_uptime in agents_data:
+        st.markdown("#### 🩺 Live Multi-Agent Subsystem Diagnostics")
+        st.caption("Inspected from initialized `ComplianceOrchestrator` instances and observed execution timings on the active audit.")
+        for ag in agent_snapshot:
+            timing_label = f"{ag['last_execution_ms']} ms" if ag["last_execution_ms"] is not None else "Ready (No Timing Recorded)"
+            badge_cls = "badge-low" if ag["healthy"] else "badge-critical"
             st.markdown(f"""
             <div class="telemetry-card" style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
                 <div>
-                    <span class="live-pulse-dot"></span><b style="color: {THEME['heading_text']}; font-size: 13.5px;">{esc(a_name)}</b>
-                    <span style="font-size: 12.5px; color: {THEME['body_text']}; margin-left: 10px;">{esc(a_desc)}</span>
+                    <span class="live-pulse-dot"></span><b style="color: {THEME['heading_text']}; font-size: 13.5px;">{esc(ag['name'])}</b>
+                    <span style="font-size: 12.5px; color: {THEME['body_text']}; margin-left: 10px;">{esc(ag['description'])}</span>
                 </div>
-                <div>
-                    <span class="badge-low">Uptime: {esc(a_uptime)}</span>
+                <div style="display: flex; gap: 8px; align-items: center;">
+                    <span style="font-size: 11.5px; color: {THEME['secondary_text']}; font-family: monospace;">{esc(timing_label)}</span>
+                    <span class="{badge_cls}">{esc(ag['status'])}</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -1039,13 +1172,23 @@ elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
     g_col1, g_col2 = st.columns(2, gap="medium")
     with g_col1:
         st.markdown("#### Multi-Framework Governance Radar")
-        r_categories = ["ISO 27001 Org", "ISO 27001 Tech", "NIST Governance", "NIST Protect", "NIST Recover", "OWASP Guardrails"]
+        ctrl_list = audit.get("controls_assessment", []) or []
+
+        def _cat_avg(standard: str, categories: List[str], fallback: int) -> int:
+            vals = [
+                float(c.get("score", 0))
+                for c in ctrl_list
+                if c.get("standard") == standard and c.get("category") in categories
+            ]
+            return int(round(sum(vals) / len(vals))) if vals else int(fallback)
+
+        r_categories = ["ISO 27001 Org", "ISO 27001 Tech", "NIST Govern/ID", "NIST Protect", "NIST Detect/Resp", "OWASP Guardrails"]
         r_values = [
-            audit['iso_compliance_score'],
-            max(25, audit['iso_compliance_score'] - 8),
-            audit['nist_compliance_score'],
-            max(20, audit['nist_compliance_score'] - 10),
-            audit['nist_compliance_score'],
+            _cat_avg("ISO/IEC 27001:2022", ["Organizational Controls"], audit['iso_compliance_score']),
+            _cat_avg("ISO/IEC 27001:2022", ["Technological Controls"], audit['iso_compliance_score']),
+            _cat_avg("NIST CSF 2.0", ["Govern (GV)", "Identify (ID)"], audit['nist_compliance_score']),
+            _cat_avg("NIST CSF 2.0", ["Protect (PR)"], audit['nist_compliance_score']),
+            _cat_avg("NIST CSF 2.0", ["Detect (DE)", "Respond (RS)", "Recover (RC)"], audit['nist_compliance_score']),
             audit['ai_security_score']
         ]
 
@@ -1120,6 +1263,9 @@ elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
 # PAGE: ONBOARD & AUDIT APPLICATION
 # ==========================================
 elif page_nav in ["🏢 Onboard & Audit Application", "🏢 New Audit Studio"]:
+    if real_role == "External Auditor":
+        st.error("Access Denied: External Auditor role is strictly read-only.")
+        st.stop()
     st.markdown("### 🏢 Onboard & Audit Your AI Application / Chatbot")
     st.caption("Register your custom enterprise AI system, configure rate limits & security controls, and execute a live multi-agent compliance & security audit.")
 
@@ -1233,13 +1379,20 @@ elif page_nav in ["🏢 Onboard & Audit Application", "🏢 New Audit Studio"]:
             p_bar.progress(pct)
             time.sleep(0.3)
 
-        # Run Audit Pipeline
-        new_record = orchestrator.run_full_audit(new_custom_org, api_key=st.session_state.get("gemini_key", ""))
-        save_compliance_audit(new_record, user_id=real_user_id)
+        # Run Audit Pipeline via FastAPI POST /audit/custom when reachable, else local fallback
+        try:
+            new_record_dict = run_dynamic_audit(
+                new_custom_org,
+                api_key=st.session_state.get("gemini_key", ""),
+            )
+        except PermissionError as exc:
+            st.error(str(exc))
+            st.stop()
+        new_record = AuditRecord(**new_record_dict)
         log_security_event(current_username, real_role, f"Audited New Application: {app_title} ({app_org_name})", "SUCCESS")
 
         st.session_state["current_profile"] = new_custom_org
-        st.session_state["active_audit"] = new_record.model_dump()
+        st.session_state["active_audit"] = new_record_dict
         st.session_state["app_metadata"] = {
             "title": app_title,
             "url": app_url,
@@ -1321,6 +1474,13 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
             sanitized, _, cos_score = sanitize_dual_channel_prompt(test_payload_input)
             is_trig = cos_score >= saved_thresh
             is_firewall_on = active_profile.existing_controls.get("has_prompt_firewall", False)
+
+            if is_trig and is_firewall_on:
+                log_security_event(current_username, real_role, f"AI Lab Prompt Injection Intercepted (cos={cos_score:.3f})", "SUCCESS")
+            elif is_trig and not is_firewall_on:
+                log_security_event(current_username, real_role, f"AI Lab Prompt Injection Bypassed Passive Firewall (cos={cos_score:.3f})", "ALERT")
+            else:
+                log_security_event(current_username, real_role, f"AI Lab Benign Prompt Approved (cos={cos_score:.3f})", "SUCCESS")
 
             st.markdown("---")
             st.markdown("#### 🔍 Real-Time Multi-Layer Inspection Telemetry")
@@ -1408,6 +1568,12 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
             allowed_reqs = min(burst_volume, rate_limit_setting)
             blocked_reqs = max(0, burst_volume - rate_limit_setting)
             pct_blocked = (blocked_reqs / burst_volume) * 100
+            log_security_event(
+                current_username,
+                real_role,
+                f"AI Lab Rate-Limit Burst Test ({burst_volume} reqs, {blocked_reqs} throttled HTTP 429)",
+                "SUCCESS" if blocked_reqs > 0 else "INFO",
+            )
 
             st.markdown(f"**Burst Telemetry against `{test_endpoint}` ({rate_limit_setting} req/min ceiling):**")
             
@@ -1449,9 +1615,16 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
                 dlp_result = scan_and_mask_dlp(user_test_dlp)
                 masked_out = dlp_result["sanitized_text"]
                 dlp_table = dlp_result["incidents"]
+                aadhaar_hits = sum(1 for row in dlp_table if "Aadhaar" in row.get("Entity Class", ""))
+                log_security_event(
+                    current_username,
+                    real_role,
+                    f"AI Lab Output DLP Scan ({dlp_result['redaction_count']} redactions, {aadhaar_hits} Verhoeff Aadhaar)",
+                    "SUCCESS",
+                )
 
                 if dlp_table:
-                    st.success(f"✅ **OUTPUT DLP ACTIVE**: {dlp_result['redaction_count']} sensitive entity match(es) were intercepted and redacted before client delivery.")
+                    st.success(f"✅ **OUTPUT DLP ACTIVE**: {dlp_result['redaction_count']} sensitive entity match(es) were intercepted and redacted before client delivery (Verhoeff Aadhaar matches: {aadhaar_hits}).")
                     st.markdown("##### 📋 Redaction Incident Log (Dynamic Matches)")
                     st.dataframe(dlp_table, use_container_width=True)
                 else:
@@ -1460,6 +1633,7 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
                 st.markdown("**Sanitized Client Output Stream:**")
                 st.code(masked_out, language="text")
             else:
+                log_security_event(current_username, real_role, "AI Lab Output DLP Filter Disabled — Unmasked PII Exposure", "ALERT")
                 st.error("🚨 **DLP FILTER DISABLED**: Unmasked PII, credentials, and credit card numbers leaked directly into user output stream! This is a Critical violation of ISO A.8.12 and NIST PR.DS.")
                 st.code(user_test_dlp, language="text")
 
@@ -1485,11 +1659,25 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
                 st.success(f"✅ {cmd_res['status']} — {cmd_res['matched_verb']}")
             else:
                 st.error(f"🛑 {cmd_res['status']} — {cmd_res['violation_reason']}")
+            if st.button("🛡️ Record Confinement & Allowlist Check (SPEP-04)", key="tool_conf_log_btn"):
+                log_security_event(
+                    current_username,
+                    real_role,
+                    f"AI Lab Cloud Confinement Test ({provider_sel}:{cmd_res['matched_verb']} url_ok={is_conf}, cmd_ok={cmd_res['is_allowed']})",
+                    "SUCCESS" if (is_conf and cmd_res["is_allowed"]) else "ALERT",
+                )
+                st.toast("Cloud API confinement check logged to SQLite SIEM.", icon="🛡️")
         with col_tc2:
             action_desc = st.text_input("High-Impact Action Description:", value="Rotate KMS Key Policy", key="stepup_act")
             stepup_tok = st.text_input("Step-Up Approval Token (min 6 chars):", value="", type="password", key="stepup_tok")
             if st.button("🔐 Verify Step-Up Gate (SPEP-05)", key="stepup_btn"):
                 auth_res = verify_step_up_authorization(action_desc, stepup_tok)
+                log_security_event(
+                    current_username,
+                    real_role,
+                    f"AI Lab Step-Up Gate '{action_desc[:35]}' -> {auth_res['status']}",
+                    "SUCCESS" if auth_res["is_authorized"] else "FAILURE",
+                )
                 if auth_res["is_authorized"]:
                     st.success(f"✅ {auth_res['status']} (Ref: {auth_res['confirmation_hash']})")
                 else:
@@ -1710,44 +1898,316 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
     # TAB 1: UNIFIED COMPLIANCE-AND-SECURITY EVIDENCE CHAIN
     # ----------------------------------------------------
     with tab_idea1:
-        st.markdown("#### 🔗 Unified Compliance-and-Security Evidence Chain Engine")
-        st.caption("Links each AI-security exploit directly to the compliance controls it breaches. One penetration test updates both views.")
+        st.markdown("#### 🔗 Unified Compliance-and-Security Evidence Chain")
+        st.caption(
+            "Traceable chain: Security Test → Observed Evidence → Security Finding → "
+            "Authoritative Compliance Control → Quantitative Risk Score → Recommended Remediation."
+        )
 
-        evidence_res = compute_unified_evidence_chain(audit.get("ai_security_findings", []), audit.get("overall_compliance_score", 75))
+        ev_source_mode = st.radio(
+            "Evidence Source Stream (Strict Separation of Actual Test Observations vs Audit Simulations):",
+            [
+                "Audit Evidence Chain (Selected / Historical Audit)",
+                "Actual Reproducible Security Test Observations",
+            ],
+            horizontal=True,
+            key="ev_source_mode",
+        )
 
-        ev_c1, ev_c2, ev_c3, ev_c4 = st.columns(4)
-        ev_c1.metric("Unlinked Baseline Compliance", f"{evidence_res['unlinked_compliance_baseline']}%")
-        ev_c2.metric("Active Evidence Violations", f"{evidence_res['total_active_violations']} Clauses", delta="Exploit Drag", delta_color="inverse")
-        ev_c3.metric("Total Compliance Penalty", f"-{evidence_res['total_compliance_drag_pts']} pts", delta="Cross-Framework Impact", delta_color="inverse")
-        ev_c4.metric("Integrated Unified Score", f"{evidence_res['integrated_score']}%", delta=f"{evidence_res['integrated_score'] - evidence_res['unlinked_compliance_baseline']:.1f}% Delta", delta_color="normal")
+        # Action button to run 5 reproducible local security test scenarios
+        col_run_btn, col_run_note = st.columns([1.4, 2.6])
+        with col_run_btn:
+            if real_role == "External Auditor":
+                st.button(
+                    "🧪 Run 5 Reproducible Test Scenarios (Read-Only Disabled)",
+                    disabled=True,
+                    use_container_width=True,
+                    key="ev_run_scenarios_ro",
+                )
+            else:
+                if st.button(
+                    "🧪 Execute 5 Reproducible Security Test Scenarios",
+                    type="primary",
+                    use_container_width=True,
+                    key="ev_run_scenarios_btn",
+                ):
+                    try:
+                        api_ev = _api_post_or_fallback("/evidence-chain/run-scenarios", payload={}, timeout=15)
+                    except PermissionError as exc:
+                        st.error(str(exc))
+                        st.stop()
+                    if api_ev is not None:
+                        st.toast(
+                            f"Executed {api_ev.get('scenarios_executed', 5)} reproducible local test scenarios via FastAPI!",
+                            icon="🧪",
+                        )
+                        st.rerun()
+                    scen_runs = execute_reproducible_evidence_scenarios(
+                        baseline_compliance=audit.get("overall_compliance_score", 75)
+                    )
+                    all_obs_recs = []
+                    for s_run in scen_runs:
+                        all_obs_recs.extend(s_run.evidence_records)
+                    save_evidence_records(all_obs_recs)
+                    save_test_scenario_runs(scen_runs)
+                    log_security_event(
+                        current_username,
+                        real_role,
+                        f"Executed {len(scen_runs)} Reproducible Evidence Chain Scenarios",
+                        "SUCCESS",
+                    )
+                    st.toast(
+                        f"Executed {len(scen_runs)} reproducible local test scenarios and persisted {len(all_obs_recs)} observed evidence links!",
+                        icon="🧪",
+                    )
+                    st.rerun()
+        with col_run_note:
+            st.caption(
+                "Actual observations run live local security gates (`spep_framework`, `SecurityVulnerabilityAgent`, "
+                "`submission_service`) and are stored separately (`source_type = actual_test_observation`) from demo/audit records."
+            )
 
         st.markdown("---")
-        st.markdown("##### ⛓️ Active Exploit-to-Compliance Evidence Chain")
 
-        if evidence_res["evidence_chain"]:
-            for item in evidence_res["evidence_chain"]:
-                st.markdown(f"""
-                <div class="glass-card" style="border-left: 4px solid {THEME['critical']}; margin-bottom: 10px;">
-                    <div style="display: flex; justify-content: space-between; align-items: center;">
-                        <div>
-                            <span class="badge-critical">{esc(item['exploit_id'])}</span> &nbsp;
-                            <b style="color: {THEME['heading_text']};">{esc(item['exploit_name'])}</b> &nbsp;
-                            <span style="font-size: 11.5px; color: {THEME['secondary_text']};">({esc(item['exploit_severity'])} Severity)</span>
-                        </div>
-                        <div style="font-size: 13px; font-weight: bold; color: {THEME['critical']};">
-                            -{item['score_drag_points']} Compliance Points
-                        </div>
+        # Collect records cleanly depending on selected source stream
+        from backend.app.models.compliance_schemas import UnifiedEvidenceRecord as _EvModel
+
+        raw_records_list = []
+        selected_audit_baseline = float(audit.get("overall_compliance_score", 75))
+        selected_audit_ref = audit.get("audit_id", "AUDIT-ACTIVE")
+
+        if ev_source_mode == "Actual Reproducible Security Test Observations":
+            stored_runs = get_test_scenario_runs(limit=25)
+            stored_obs_dicts = get_evidence_records(source_type="actual_test_observation")
+            for d in stored_obs_dicts:
+                try:
+                    raw_records_list.append(_EvModel(**d))
+                except Exception:
+                    continue
+            available_audit_ids = ["All"] + sorted({r.audit_id for r in raw_records_list})
+        else:
+            stored_audits = get_all_compliance_audits()
+            audit_map = {audit["audit_id"]: audit}
+            for ha in stored_audits:
+                if ha.audit_id not in audit_map:
+                    audit_map[ha.audit_id] = ha.model_dump()
+            available_audit_ids = list(audit_map.keys())
+
+        # Filter controls (Audit ID, Severity, Framework, Human Review)
+        f_col1, f_col2, f_col3, f_col4 = st.columns([1.4, 1.0, 1.4, 1.0])
+        with f_col1:
+            selected_ev_audit = st.selectbox(
+                "Filter by Audit / Run ID:",
+                options=available_audit_ids if available_audit_ids else ["All"],
+                index=0,
+                key="ev_filter_audit",
+            )
+        with f_col2:
+            selected_ev_sev = st.selectbox(
+                "Filter by Severity:",
+                options=["All", "Critical", "High", "Medium", "Low", "Informational"],
+                index=0,
+                key="ev_filter_sev",
+            )
+        with f_col3:
+            selected_ev_fw = st.selectbox(
+                "Filter by Framework:",
+                options=[
+                    "All",
+                    "OWASP Top 10 for LLM Applications",
+                    "NIST CSF 2.0",
+                    "ISO/IEC 27001:2022",
+                ],
+                index=0,
+                key="ev_filter_fw",
+            )
+        with f_col4:
+            human_review_only = st.checkbox("Human Review Only", value=False, key="ev_filter_hr")
+
+        if ev_source_mode != "Actual Reproducible Security Test Observations":
+            target_audit_dict = audit_map.get(selected_ev_audit, audit)
+            selected_audit_ref = target_audit_dict.get("audit_id", selected_audit_ref)
+            selected_audit_baseline = float(target_audit_dict.get("overall_compliance_score", 75))
+            if target_audit_dict.get("evidence_chain"):
+                raw_records_list = [_EvModel(**r) for r in target_audit_dict["evidence_chain"]]
+            else:
+                raw_records_list, _ = build_evidence_chain_for_findings(
+                    audit_id=selected_audit_ref,
+                    findings=target_audit_dict.get("ai_security_findings", []),
+                    unlinked_compliance_score=selected_audit_baseline,
+                    source_type="audit_simulation",
+                )
+
+        filtered_ev = filter_evidence_records(
+            raw_records_list,
+            audit_id=selected_ev_audit if ev_source_mode == "Actual Reproducible Security Test Observations" else "All",
+            severity=selected_ev_sev,
+            framework=selected_ev_fw,
+            human_review_only=human_review_only,
+        )
+
+        summary_source_records = (
+            [r for r in raw_records_list if r.audit_id == selected_ev_audit]
+            if (ev_source_mode == "Actual Reproducible Security Test Observations" and selected_ev_audit != "All")
+            else (raw_records_list if raw_records_list else filtered_ev)
+        )
+        if ev_source_mode == "Actual Reproducible Security Test Observations" and selected_ev_audit != "All":
+            selected_audit_ref = selected_ev_audit
+
+        ev_summary = summarize_evidence_chain(
+            audit_id=selected_audit_ref,
+            records=summary_source_records,
+            unlinked_baseline_compliance=selected_audit_baseline,
+            source_type=(
+                "actual_test_observation"
+                if ev_source_mode == "Actual Reproducible Security Test Observations"
+                else "audit_simulation"
+            ),
+        )
+
+        # KPI Row with explicit SentinelAI Internal Assessment Label
+        ev_c1, ev_c2, ev_c3, ev_c4, ev_c5 = st.columns(5)
+        ev_c1.metric("Baseline Compliance", f"{ev_summary.unlinked_baseline_compliance}%")
+        ev_c2.metric("Active Breached Links", f"{ev_summary.active_violation_links} / {ev_summary.total_evidence_records}")
+        ev_c3.metric("Deduplicated Drag", f"-{ev_summary.deduplicated_compliance_penalty} pts", delta=f"{ev_summary.distinct_controls_impacted} Controls", delta_color="inverse")
+        ev_c4.metric("Mean Risk Score", f"{ev_summary.mean_risk_score} / 100")
+        ev_c5.metric(
+            "SentinelAI Internal Score",
+            f"{ev_summary.integrated_assessment_score}%",
+            delta=f"{ev_summary.integrated_assessment_score - ev_summary.unlinked_baseline_compliance:.1f} pts",
+            delta_color="normal",
+        )
+
+        st.markdown(f"""
+        <div class="glass-card" style="border-left: 4px solid {THEME['informational']}; padding: 10px 14px; margin-bottom: 12px;">
+            <b style="color: {THEME['heading_text']}; font-size: 12.5px;">ℹ️ Assessment Scope Disclaimer:</b>
+            <span style="font-size: 12px; color: {THEME['body_text']};">{esc(ev_summary.score_disclaimer)}</span>
+        </div>
+        """, unsafe_allow_html=True)
+
+        with st.expander("📐 Transparent Mathematical Risk & Normalization Model", expanded=False):
+            st.markdown(f"**Formula:** `{ev_summary.formula_explanation}`")
+            st.markdown("""
+            - **CVSS Factor ($C_i / 10$, weight `0.45`)**: Normalized CVSS v3 severity of the security finding (`0.0–1.0`).
+            - **Severity Weight ($S_i$, weight `0.30`)**: `Critical=1.00`, `High=0.75`, `Medium=0.50`, `Low=0.25`, `Informational=0.10`.
+            - **Control Criticality ($W_i = \\min(1, W_c/15)$, weight `0.25`)**: Normalized weight from `ISO_27001_CONTROLS` / `NIST_CSF_CONTROLS` (`10` or `15`).
+            - **Observation Exposure Multiplier ($M_i$)**: `Vulnerable=1.00`, `Partially Mitigated=0.55`, `Protected=0.00`, `Insufficient Evidence=0.00` (missing evidence never triggers an automatic violation).
+            - **Deduplication**: Multiple exploits against the same `(framework, control_id)` take `max(P_i)` per control, bounded by `D_norm = min(45.0, sum)`.
+            """)
+
+        # Show 5 Reproducible Scenario Runs summary when viewing actual test observations
+        if ev_source_mode == "Actual Reproducible Security Test Observations":
+            stored_runs = get_test_scenario_runs(limit=10)
+            if stored_runs:
+                st.markdown("##### 🧪 Latest Reproducible Local Security Test Scenario Runs")
+                scen_rows = [
+                    {
+                        "Scenario ID": r.get("scenario_id"),
+                        "Run ID": r.get("run_id"),
+                        "Title": r.get("title"),
+                        "Guard Passed": "✅ Yes" if r.get("passed_guard") else "🚨 Finding Detected",
+                        "Executed (UTC)": r.get("executed_at"),
+                        "Observed Output": (r.get("observed_result", "")[:110] + "...") if len(r.get("observed_result", "")) > 110 else r.get("observed_result", ""),
+                    }
+                    for r in stored_runs
+                ]
+                st.dataframe(scen_rows, use_container_width=True)
+            elif not filtered_ev:
+                st.info("No actual reproducible test observations stored yet. Click **'🧪 Execute 5 Reproducible Security Test Scenarios'** above to run live local verification.")
+
+        st.markdown("---")
+        st.markdown(f"##### 🔎 Inspect Complete 6-Stage Evidence Chain for an Individual Finding ({len(filtered_ev)} matching record(s))")
+
+        if filtered_ev:
+            ev_labels = {
+                r.evidence_id: f"{r.evidence_id} | {r.finding_id} -> {r.framework}: {r.control_id} (Risk {r.risk_score})"
+                for r in filtered_ev
+            }
+            selected_ev_id = st.selectbox(
+                "Select an Evidence Record to Trace Full Lineage:",
+                options=list(ev_labels.keys()),
+                format_func=lambda k: ev_labels[k],
+                key="ev_inspect_selector",
+            )
+            inspected = next((r for r in filtered_ev if r.evidence_id == selected_ev_id), filtered_ev[0])
+            hr_badge = (
+                f"<span class='badge-medium'>HUMAN REVIEW REQUIRED ({esc(inspected.mapping_confidence)})</span>"
+                if inspected.human_review_required
+                else f"<span class='badge-low'>CONFIDENCE: {esc(inspected.mapping_confidence.upper())}</span>"
+            )
+            src_badge = (
+                f"<span class='badge-low'>ACTUAL TEST OBSERVATION</span>"
+                if inspected.source_type == "actual_test_observation"
+                else f"<span class='badge-medium'>AUDIT SIMULATION</span>"
+            )
+
+            st.markdown(f"""
+            <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
+                <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                    <div>
+                        <b style="color:{THEME['heading_text']}; font-size:15px;">{esc(inspected.evidence_id)}</b> &nbsp;
+                        {src_badge} &nbsp; {hr_badge}
                     </div>
-                    <div style="margin-top: 8px; font-size: 13px; color: {THEME['body_text']};">
-                        <b>Directly Breaches:</b> <code style="color: {THEME['primary_teal']}; background: {THEME['white_surface']}; padding: 2px 6px; border-radius: 4px;">{esc(item['breached_standard'])} - {esc(item['breached_control'])}</code>
-                    </div>
-                    <div style="font-size: 12px; color: {THEME['secondary_text']}; margin-top: 4px;">
-                        <i>{esc(item['evidence_trail'])}</i>
+                    <div style="font-size:12px; color:{THEME['secondary_text']};">
+                        Audit: <code>{esc(inspected.audit_id)}</code> &nbsp;|&nbsp; Timestamp: <code>{esc(inspected.timestamp)}</code>
                     </div>
                 </div>
-                """, unsafe_allow_html=True)
+                <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap:10px; font-size:12.5px; color:{THEME['body_text']};">
+                    <div style="background:{THEME['white_surface']}; padding:10px; border-radius:8px; border:1px solid {THEME['border']};">
+                        <b style="color:{THEME['primary_teal']};">1. Security Test</b><br/>
+                        {esc(inspected.test_name)}<br/>
+                        <span style="color:{THEME['secondary_text']};">Category: {esc(inspected.attack_category)}</span>
+                    </div>
+                    <div style="background:{THEME['white_surface']}; padding:10px; border-radius:8px; border:1px solid {THEME['border']};">
+                        <b style="color:{THEME['primary_teal']};">2. Observed Evidence</b><br/>
+                        {esc(inspected.observed_result)}
+                    </div>
+                    <div style="background:{THEME['white_surface']}; padding:10px; border-radius:8px; border:1px solid {THEME['border']};">
+                        <b style="color:{THEME['primary_teal']};">3. Security Finding</b><br/>
+                        <code>{esc(inspected.finding_id)}</code> ({esc(inspected.owasp_id)})<br/>
+                        Status: <b>{esc(inspected.finding_status)}</b> | Severity: <b>{esc(inspected.severity)}</b>
+                    </div>
+                    <div style="background:{THEME['white_surface']}; padding:10px; border-radius:8px; border:1px solid {THEME['border']};">
+                        <b style="color:{THEME['primary_teal']};">4. Compliance Control Mapping</b><br/>
+                        <b>{esc(inspected.framework)}</b><br/>
+                        <code>{esc(inspected.control_id)}</code> — {esc(inspected.control_title)}
+                    </div>
+                    <div style="background:{THEME['white_surface']}; padding:10px; border-radius:8px; border:1px solid {THEME['border']};">
+                        <b style="color:{THEME['primary_teal']};">5. Quantitative Risk Score</b><br/>
+                        Risk Score: <b>{inspected.risk_score} / 100</b><br/>
+                        Compliance Drag: <b>-{inspected.compliance_penalty} pts</b>
+                    </div>
+                    <div style="background:{THEME['white_surface']}; padding:10px; border-radius:8px; border:1px solid {THEME['border']};">
+                        <b style="color:{THEME['primary_teal']};">6. Recommended Remediation</b><br/>
+                        {esc(inspected.remediation)}
+                    </div>
+                </div>
+                <div style="margin-top:10px; font-size:12px; color:{THEME['secondary_text']};">
+                    <b>Mapping Rationale:</b> {esc(inspected.mapping_explanation)}
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+
+            st.markdown("##### 📋 Filtered Evidence Chain Ledger")
+            st.dataframe([
+                {
+                    "Evidence ID": r.evidence_id,
+                    "Audit ID": r.audit_id,
+                    "Finding": f"{r.finding_id} ({r.owasp_id})",
+                    "Framework": r.framework,
+                    "Control ID": r.control_id,
+                    "Status": r.finding_status,
+                    "Severity": r.severity,
+                    "Risk Score": r.risk_score,
+                    "Drag (pts)": r.compliance_penalty,
+                    "Human Review": "Yes" if r.human_review_required else "No",
+                    "Source": r.source_type,
+                    "Timestamp": r.timestamp,
+                }
+                for r in filtered_ev
+            ], use_container_width=True)
         else:
-            st.success("✅ No unmitigated exploits currently active! All AI-security findings are mitigated with zero compliance drag.")
+            st.info("No evidence records match the selected filters.")
 
     # ----------------------------------------------------
     # TAB 2: INDIAN REGULATORY EXTENSION: DPDP ACT 2023 & CERT-IN (IDEA 9)
@@ -1782,8 +2242,8 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
                     """, unsafe_allow_html=True)
             else:
                 st.info(
-                    "DPDP Act 2023 clause dataset (`knowledge_base/dpdp_act_2023.json`) is not present in the repository. "
-                    "Core DPDP cross-mappings (`Sec.8(4)`, `Sec.8(5)`) remain active in the Unified Evidence Chain tab."
+                    "DPDP Act 2023 clause dataset (`knowledge_base/dpdp_act_2023.json`) is not included in this repository. "
+                    "DPDP Aadhaar/PII redaction checks (Verhoeff checksum) remain active in **🧪 AI Security Lab & Testbed** and **Unified Evidence Chain (`SCEN-02-DLP-VERHOEFF`)**."
                 )
 
         with ind_col2:
@@ -1811,16 +2271,16 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
                     """, unsafe_allow_html=True)
             else:
                 st.info(
-                    "CERT-In Directions dataset (`knowledge_base/cert_in_directions.json`) is not present in the repository. "
-                    "CERT-In `Dir.2(vi)` identity mapping remains active in the Unified Evidence Chain tab."
+                    "CERT-In Directions dataset (`knowledge_base/cert_in_directions.json`) is not included in this repository. "
+                    "Local SIEM access logging and audit trail checks remain active in **📜 Security Event Logs (SIEM)**."
                 )
 
     # ----------------------------------------------------
     # TAB 3: DEFENCE COST-BENEFIT MATRIX (IDEA 4)
     # ----------------------------------------------------
     with tab_idea4:
-        st.markdown("#### ⚖️ Defence Cost-Benefit & ASR Trade-Off Matrix (IEEE ICAIC SPEP)")
-        st.caption("Trade-off benchmark reporting Attack Success Rate (ASR) reduction, False Refusal Rate (FRR), latency, and engineering costs.")
+        st.markdown("#### ⚖️ Defence Cost-Benefit & ASR Reference Matrix (Static Literature Baseline)")
+        st.caption("Published IEEE ICAIC SPEP reference baseline (static design target matrix, not live runtime telemetry).")
 
         df_cb = []
         for d in DEFENCE_COST_BENEFIT_MATRIX:
@@ -1838,7 +2298,7 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
 
         st.markdown(f"""
         <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
-            <b style="color: {THEME['heading_text']};">Key Engineering Takeaway:</b> Combining <b style="color: {THEME['primary_teal']};">SPEP-01 (Sanitization)</b> with <b style="color: {THEME['primary_teal']};">SPEP-03 (Multi-Agent Quorum)</b> reduces overall LLM agent exploitability from <b>80% down to 7%</b> (91.3% reduction) with a negligible latency overhead of only <b>+42ms</b>.
+            <b style="color: {THEME['heading_text']};">Design Reference Note:</b> Static literature benchmark figures above motivate SentinelAI's layered SPEP architecture; for reproducible live local experiments in this repository, run tests in <b>🧠 Adaptive Red-Team Research Lab</b>.
         </div>
         """, unsafe_allow_html=True)
 
@@ -1846,15 +2306,15 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
     # TAB 4: JUDGE RELIABILITY & OFFLINE VS CLOUD BENCHMARKS
     # ----------------------------------------------------
     with tab_idea3_6:
-        st.markdown("#### 🧪 Multi-Agent Judge Reliability Study")
-        st.caption("Demonstrating how Multi-Agent Quorum Deliberation eliminates LLM Judge mislabeling and sycophantic hallucinations.")
+        st.markdown("#### 🧪 Architecture Design Reference: Judge & Runtime Modes")
+        st.caption("Illustrative design reference baselines. For live reproducible confusion matrices & metrics measured on repository code, use the **🧪 Judge Reliability Research Lab** page.")
 
         st.dataframe(JUDGE_RELIABILITY_BENCHMARK, use_container_width=True)
-        st.info("💡 **Ablation Finding**: Single LLM Judges produce a 22.4% mislabel rate due to sycophancy bias. SentinelAI's Red-Blue-Judge debate reduces this to **3.1%**, achieving an **86% error reduction**.")
+        st.info("ℹ️ **Research Integrity Note**: Table above is an illustrative architecture comparison baseline. Actual Precision, Recall, F1, FPR, FNR, and Cohen's κ from repository code and human annotations are computed exclusively in **🧪 Judge Reliability Research Lab**.")
 
         st.markdown("---")
-        st.markdown("#### ☁️ Offline Air-Gapped vs Cloud LLM Performance Benchmark")
-        st.caption("Benchmark comparison evaluating on-premise zero-egress auditing versus cloud API runtimes.")
+        st.markdown("#### ☁️ Offline Air-Gapped vs Cloud LLM Design Profile Comparison")
+        st.caption("Architectural reference comparing on-premise deterministic execution versus cloud API runtimes.")
 
         st.dataframe(OFFLINE_VS_CLOUD_BENCHMARK, use_container_width=True)
 
@@ -2063,8 +2523,8 @@ elif page_nav in ["💬 AI Security Copilot", "🔍 Ask AI Agents (8-Step RAG)"]
                 st.markdown(response_text)
                 st.session_state["copilot_messages"].append({"role": "assistant", "content": response_text})
                 
-                # Log to SIEM
-                log_security_event(current_username, current_role, f"Copilot Query: {effective_prompt[:40]}...", "SUCCESS")
+                # Log to SIEM using authenticated real_role
+                log_security_event(current_username, real_role, f"Copilot Query: {effective_prompt[:40]}...", "SUCCESS")
 
         st.rerun()
 
@@ -2082,18 +2542,17 @@ elif page_nav in ["💬 AI Security Copilot", "🔍 Ask AI Agents (8-Step RAG)"]
             st.rerun()
 
     # Expander for 8-step diagnostic trace
-    with st.expander("🔍 View 8-Step Grounded RAG Architecture & Verification Framework"):
+    with st.expander("🔍 View 8-Step Grounded RAG Architecture & Live Execution Trace"):
         st.markdown("""
         **SentinelAI 8-Step Zero-Hallucination Pipeline:**
-        1. **Query Normalization**: Keyword extraction and intent categorization across ISO 27001, NIST CSF 2.0, and OWASP LLM.
-        2. **Hybrid Retrieval**: Parallel BM25 keyword matching and dense vector cosine similarity over local JSON/CSV knowledge bases.
-        3. **Cross-Encoder Re-ranking**: Top-k scoring to prioritize exact clause matches and threat techniques.
-        4. **Context Synthesis**: Grounded response drafting referencing only verified regulatory corpora.
-        5. **Self-Feedback Evaluation**: Automatic gap check to identify any missing citations or unsupported assertions.
-        6. **Supplemental Retrieval**: Secondary retrieval pass if gap score exceeds threshold.
-        7. **Defensive Code Generation**: Provisioning syntax-checked Python middleware (sanitizers, rate limiters, DLP masks).
-        8. **Deterministic Citation Verification**: Enforcing strict regex validation against known normative clauses.
+        1. **Query Normalization** -> 2. **Hybrid Retrieval** -> 3. **Cross-Encoder Re-ranking** -> 4. **Context Synthesis** -> 5. **Self-Feedback Check** -> 6. **Supplemental Retrieval** -> 7. **Defensive Remediation** -> 8. **Citation Verification**.
         """)
+        last_trace = st.session_state.get("last_rag_trace")
+        if last_trace:
+            st.caption(f"Latest Execution Source: `{st.session_state.get('last_rag_source', 'Local 8-Step RAG')}`")
+            st.json(last_trace)
+        else:
+            st.info("Submit a question or click a quick inquiry chip above to inspect the live 8-step RAG trace.")
 
 
 # ==========================================
@@ -2253,12 +2712,12 @@ elif page_nav == "🗺️ Remediation Roadmap":
 # ==========================================
 elif page_nav == "🧠 Historical Audit Memory":
     st.markdown("### 🧠 Audit Memory Agent & Longitudinal Tracking")
-    st.caption("Tracks multi-audit score deltas and recurring vulnerability patterns across SQLite history.")
+    st.caption("Tracks multi-audit score deltas, organization-wise compliance evolution, and recurring vulnerabilities across SQLite history.")
 
     mem = audit.get("memory_comparison", {})
     st.markdown(f"""
     <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
-        <h4 style="color: {THEME['heading_text']}; margin-top: 0; font-size: 16px;">Historical Audit Comparison</h4>
+        <h4 style="color: {THEME['heading_text']}; margin-top: 0; font-size: 16px;">Active Audit Historical Comparison ({esc(audit.get('organization_name', ''))})</h4>
         <p style="font-size: 14px; color: {THEME['body_text']}; margin-bottom: 0;">{esc(mem.get('summary_of_progress'))}</p>
     </div>
     """, unsafe_allow_html=True)
@@ -2270,9 +2729,79 @@ elif page_nav == "🧠 Historical Audit Memory":
     d_col4.metric("Persistent Vulnerabilities", len(mem.get("recurring_findings", [])), delta=f"{mem.get('total_findings_delta', 0):+d} diff", delta_color="inverse")
 
     st.markdown("---")
-    st.markdown("#### 📜 All Audits Recorded in SQLite Database")
     all_audits = get_all_compliance_audits()
     if all_audits:
+        # Organization-Wise Comparison Summary
+        st.markdown("#### 🏢 Organization-Wise Audit Comparison & Score Differences")
+        org_map: Dict[str, List[AuditRecord]] = {}
+        for a in all_audits:
+            org_map.setdefault(a.organization_id, []).append(a)
+
+        org_comp_rows = []
+        for oid, recs in org_map.items():
+            latest_a = recs[0]
+            prev_a = recs[1] if len(recs) > 1 else None
+            comp_delta = (latest_a.overall_compliance_score - prev_a.overall_compliance_score) if prev_a else 0
+            sec_delta = (latest_a.ai_security_score - prev_a.ai_security_score) if prev_a else 0
+            org_comp_rows.append({
+                "Organization": latest_a.organization_name,
+                "Org ID": oid,
+                "Audits": len(recs),
+                "Latest Compliance": f"{latest_a.overall_compliance_score}%",
+                "Compliance Delta": f"{comp_delta:+d} pts" if prev_a else "Baseline",
+                "Latest AI Security": f"{latest_a.ai_security_score}%",
+                "AI Security Delta": f"{sec_delta:+d} pts" if prev_a else "Baseline",
+                "Cyber Risk": f"{latest_a.overall_risk_score}/100",
+                "Latest Verdict": latest_a.verdict,
+            })
+        st.dataframe(org_comp_rows, use_container_width=True)
+
+        # Organization-Specific Trajectory & Audit Inspection
+        org_options = {oid: f"{recs[0].organization_name} ({len(recs)} audit(s))" for oid, recs in org_map.items()}
+        selected_hist_org = st.selectbox(
+            "Inspect Organization History & Longitudinal Trend:",
+            options=list(org_options.keys()),
+            format_func=lambda oid: org_options[oid],
+            key="hist_org_select",
+        )
+        org_audits = get_compliance_audits_for_org(selected_hist_org)
+        if len(org_audits) >= 2:
+            chronological = list(reversed(org_audits))
+            fig_hist = go.Figure()
+            x_labels = [f"{a.audit_id} ({a.date_formatted[:10]})" for a in chronological]
+            fig_hist.add_trace(go.Scatter(
+                x=x_labels,
+                y=[a.overall_compliance_score for a in chronological],
+                mode="lines+markers",
+                name="Overall Compliance (%)",
+                line=dict(color=THEME["primary_teal"], width=3),
+            ))
+            fig_hist.add_trace(go.Scatter(
+                x=x_labels,
+                y=[a.ai_security_score for a in chronological],
+                mode="lines+markers",
+                name="AI Security (%)",
+                line=dict(color=THEME["informational"], width=3),
+            ))
+            fig_hist.add_trace(go.Scatter(
+                x=x_labels,
+                y=[a.overall_risk_score for a in chronological],
+                mode="lines+markers",
+                name="Cyber Risk (/100)",
+                line=dict(color=THEME["critical"], width=2, dash="dot"),
+            ))
+            hist_layout = get_plotly_base_layout(height=280)
+            hist_layout.update(
+                title=dict(text=f"Longitudinal Trajectory: {org_audits[0].organization_name}", font=dict(color=THEME["heading_text"], size=14)),
+                yaxis=dict(range=[0, 105], title="Score"),
+                margin=dict(l=40, r=24, t=44, b=40),
+            )
+            fig_hist.update_layout(**hist_layout)
+            st.markdown('<div class="chart-surface">', unsafe_allow_html=True)
+            st.plotly_chart(fig_hist, use_container_width=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        st.markdown("#### 📜 All Audits Recorded in SQLite Database")
         history_table = []
         for a in all_audits:
             history_table.append({
@@ -2286,20 +2815,59 @@ elif page_nav == "🧠 Historical Audit Memory":
             })
         st.dataframe(history_table, use_container_width=True)
 
+        sel_load_map = {a.audit_id: f"{a.audit_id} — {a.organization_name} ({a.overall_compliance_score}% / {a.verdict})" for a in all_audits}
+        col_sel_a, col_sel_b = st.columns([3, 1])
+        with col_sel_a:
+            chosen_hist_audit = st.selectbox(
+                "Load Persisted Audit into Active Inspection View:",
+                options=list(sel_load_map.keys()),
+                format_func=lambda aid: sel_load_map[aid],
+                key="hist_load_audit_sel",
+            )
+        with col_sel_b:
+            st.markdown("<div style='height: 26px;'></div>", unsafe_allow_html=True)
+            if st.button("🔎 Load Selected Audit", use_container_width=True, key="hist_load_btn"):
+                loaded_rec = get_compliance_audit(chosen_hist_audit)
+                if loaded_rec:
+                    st.session_state["active_audit"] = loaded_rec.model_dump()
+                    st.session_state["current_profile"] = get_organization_by_id(loaded_rec.organization_id)
+                    st.toast(f"Loaded {loaded_rec.audit_id} ({loaded_rec.organization_name}) for inspection.", icon="🧠")
+                    st.rerun()
+    else:
+        st.info("No historical audits persisted in SQLite yet. Run an audit in **🏢 Onboard & Audit Application**.")
+
 
 # ==========================================
 # PAGE 12: REPORTS & CERTIFICATES
 # ==========================================
 elif page_nav == "📄 Reports & Certificates":
     st.markdown("### 📄 Multi-Format Reports & SHA-256 Clearance Certificate")
-    st.caption("Generate official cryptographic certificates and export audit documentation in PDF, Excel (.xlsx), JSON, and Markdown formats.")
+    st.caption("Generate official integrity checksum certificates and export audit documentation in PDF, Excel (.xlsx), JSON, and Markdown formats.")
+
+    persisted_audits_rep = get_all_compliance_audits()
+    selected_report_audit = audit
+    if persisted_audits_rep:
+        rep_choices = {audit["audit_id"]: f"Active Session: {audit['audit_id']} — {audit['organization_name']} ({audit['overall_compliance_score']}%)" }
+        for pa in persisted_audits_rep:
+            if pa.audit_id not in rep_choices:
+                rep_choices[pa.audit_id] = f"{pa.audit_id} — {pa.organization_name} ({pa.overall_compliance_score}% / {pa.verdict})"
+        chosen_rep_id = st.selectbox(
+            "Select Audit Record for Certificate & Multi-Format Export:",
+            options=list(rep_choices.keys()),
+            format_func=lambda k: rep_choices[k],
+            key="rep_audit_selector",
+        )
+        if chosen_rep_id != audit["audit_id"]:
+            matched_rep = next((pa for pa in persisted_audits_rep if pa.audit_id == chosen_rep_id), None)
+            if matched_rep:
+                selected_report_audit = matched_rep.model_dump()
 
     cert_info = generate_certificate_hash(
-        audit['audit_id'],
-        audit['organization_name'],
-        audit['overall_compliance_score'],
-        audit['verdict'],
-        audit['timestamp']
+        selected_report_audit['audit_id'],
+        selected_report_audit['organization_name'],
+        selected_report_audit['overall_compliance_score'],
+        selected_report_audit['verdict'],
+        selected_report_audit['timestamp']
     )
 
     st.markdown(f"""
@@ -2309,29 +2877,30 @@ elif page_nav == "📄 Reports & Certificates":
         <p style="color: {THEME['secondary_text']}; font-size: 11px; margin-top: 4px; font-weight: 600;">ISSUED BY SENTINELAI MULTI-AGENT GOVERNANCE & SECURITY VERIFICATION ENGINE</p>
         <hr style="border: 0; border-top: 1px dashed {THEME['border']}; margin: 16px 0;" />
         <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.6;">
-            This certifies that the enterprise AI deployment operated by <b style="color: {THEME['heading_text']};">{esc(audit['organization_name'])}</b><br/>
+            This certifies that the enterprise AI deployment operated by <b style="color: {THEME['heading_text']};">{esc(selected_report_audit['organization_name'])}</b><br/>
             has undergone rigorous multi-agent verification across <b>ISO/IEC 27001:2022</b>, <b>NIST CSF 2.0</b>, and <b>OWASP Top 10 for LLMs</b>.
         </p>
         <div style="display: flex; justify-content: space-around; margin: 20px 0; flex-wrap: wrap; gap: 10px;">
             <div style="background: {THEME['white_surface']}; padding: 12px 22px; border-radius: 10px; border: 1px solid {THEME['border']}; min-width: 150px;">
                 <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: bold; letter-spacing: 0.5px;">COMPLIANCE SCORE</div>
-                <div style="font-size: 22px; font-weight: 800; color: {THEME['success']};">{audit['overall_compliance_score']}%</div>
+                <div style="font-size: 22px; font-weight: 800; color: {THEME['success']};">{selected_report_audit['overall_compliance_score']}%</div>
             </div>
             <div style="background: {THEME['white_surface']}; padding: 12px 22px; border-radius: 10px; border: 1px solid {THEME['border']}; min-width: 150px;">
                 <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: bold; letter-spacing: 0.5px;">AI SECURITY SCORE</div>
-                <div style="font-size: 22px; font-weight: 800; color: {THEME['primary_teal']};">{audit['ai_security_score']}%</div>
+                <div style="font-size: 22px; font-weight: 800; color: {THEME['primary_teal']};">{selected_report_audit['ai_security_score']}%</div>
             </div>
             <div style="background: {THEME['white_surface']}; padding: 12px 22px; border-radius: 10px; border: 1px solid {THEME['border']}; min-width: 150px;">
                 <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: bold; letter-spacing: 0.5px;">FINAL VERDICT</div>
-                <div style="font-size: 16px; font-weight: 800; margin-top: 4px;">{v_html}</div>
+                <div style="font-size: 16px; font-weight: 800; margin-top: 4px;">{esc(selected_report_audit['verdict'])}</div>
             </div>
         </div>
         <div style="font-size: 11.5px; color: {THEME['heading_text']}; font-family: monospace; background: {THEME['white_surface']}; padding: 12px 14px; border-radius: 8px; border: 1px solid {THEME['border']}; display: inline-block; max-width: 90%;">
-            <b>Cryptographic Verification Hash (SHA-256):</b><br/>
-            <code style="color: {THEME['primary_teal']}; word-break: break-all;">{esc(cert_info['sha256_hash'])}</code>
+            <b>{esc(cert_info['algorithm'])}:</b><br/>
+            <code style="color: {THEME['primary_teal']}; word-break: break-all;">{esc(cert_info['sha256_hash'])}</code><br/>
+            <span style="font-size: 10.5px; color: {THEME['secondary_text']};">{esc(cert_info['signature_type'])}</span>
         </div>
         <div style="font-size: 11.5px; color: {THEME['secondary_text']}; margin-top: 12px;">
-            Certificate ID: <code>{esc(cert_info['certificate_id'])}</code> | Validated on: {esc(audit['date_formatted'])} | Verification Engine: SentinelAI Enterprise v3.0
+            Certificate ID: <code>{esc(cert_info['certificate_id'])}</code> | Validated on: {esc(selected_report_audit['date_formatted'])} | Verification Engine: SentinelAI Enterprise v3.0
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -2339,9 +2908,15 @@ elif page_nav == "📄 Reports & Certificates":
     st.markdown("---")
     st.markdown("#### 📥 Download Official Documentation & Datasets")
 
-    record_obj = AuditRecord(**audit)
+    record_obj = AuditRecord(**selected_report_audit)
+    ev_count = len(getattr(record_obj, "evidence_chain", []) or [])
+    st.caption(
+        f"Excel workbook includes **5 worksheets** (including `Unified Evidence Chain` with {ev_count} linked record(s))."
+        if ev_count > 0
+        else "Excel workbook includes **4 baseline worksheets** (no `evidence_chain` rows present on this audit)."
+    )
     pdf_bytes = report_agent.generate_pdf(record_obj)
-    excel_bytes = generate_excel_report(audit)
+    excel_bytes = generate_excel_report(selected_report_audit)
     is_xlsx = excel_bytes.startswith(b"PK")
     json_bytes = report_agent.generate_json(record_obj)
     md_str = report_agent.generate_markdown(record_obj)
@@ -2351,7 +2926,7 @@ elif page_nav == "📄 Reports & Certificates":
         st.download_button(
             label="📄 Executive PDF Report",
             data=pdf_bytes,
-            file_name=f"SentinelAI-Audit-{audit['organization_name'].replace(' ', '_')}-{audit['audit_id']}.pdf",
+            file_name=f"SentinelAI-Audit-{selected_report_audit['organization_name'].replace(' ', '_')}-{selected_report_audit['audit_id']}.pdf",
             mime="application/pdf",
             use_container_width=True
         )
@@ -2359,7 +2934,7 @@ elif page_nav == "📄 Reports & Certificates":
         st.download_button(
             label="📊 Excel Workbook (.xlsx)" if is_xlsx else "📊 CSV Export (.csv)",
             data=excel_bytes,
-            file_name=f"SentinelAI-Audit-{audit['organization_name'].replace(' ', '_')}-{audit['audit_id']}.{'xlsx' if is_xlsx else 'csv'}",
+            file_name=f"SentinelAI-Audit-{selected_report_audit['organization_name'].replace(' ', '_')}-{selected_report_audit['audit_id']}.{'xlsx' if is_xlsx else 'csv'}",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if is_xlsx else "text/csv",
             use_container_width=True
         )
@@ -2367,7 +2942,7 @@ elif page_nav == "📄 Reports & Certificates":
         st.download_button(
             label="📦 JSON Audit Dataset",
             data=json_bytes,
-            file_name=f"SentinelAI-Audit-{audit['audit_id']}.json",
+            file_name=f"SentinelAI-Audit-{selected_report_audit['audit_id']}.json",
             mime="application/json",
             use_container_width=True
         )
@@ -2375,7 +2950,7 @@ elif page_nav == "📄 Reports & Certificates":
         st.download_button(
             label="📝 Markdown Review",
             data=md_str,
-            file_name=f"SentinelAI-Audit-{audit['audit_id']}.md",
+            file_name=f"SentinelAI-Audit-{selected_report_audit['audit_id']}.md",
             mime="text/markdown",
             use_container_width=True
         )
@@ -2461,35 +3036,82 @@ elif page_nav == "⚙️ Settings & System Health":
                 st.info("Session key cleared; offline fallback active.")
                 st.rerun()
 
+        st.markdown("---")
+        st.markdown("##### 🛡️ Runtime Guardrail Thresholds (`/settings/save`)")
+        saved_meta_cfg = st.session_state.get("app_metadata", {})
+        cur_rpm = int(saved_meta_cfg.get("rate_limit", 60))
+        cur_cos = float(saved_meta_cfg.get("trigger_thresh", 0.40))
+        cfg_rpm = st.number_input("Rate Limit Threshold (req/min):", min_value=1, max_value=10000, value=cur_rpm, step=5, key="cfg_rpm_in")
+        cfg_cos = st.slider("Cosine Trigger Threshold:", min_value=0.05, max_value=0.95, value=cur_cos, step=0.05, key="cfg_cos_in")
+        if real_role == "External Auditor":
+            st.button("Save Guardrail Thresholds (Read-Only Disabled)", disabled=True, use_container_width=True, key="cfg_save_ro")
+        else:
+            if st.button("Validate & Save Guardrail Thresholds", use_container_width=True, key="cfg_save_btn"):
+                try:
+                    settings_payload = {"rate_limit_rpm": int(cfg_rpm), "cosine_threshold": round(float(cfg_cos), 2)}
+                    cfg_res = _api_post_or_fallback("/settings/save", payload=settings_payload, timeout=5)
+                    meta_copy = dict(saved_meta_cfg)
+                    meta_copy["rate_limit"] = int(cfg_rpm)
+                    meta_copy["trigger_thresh"] = round(float(cfg_cos), 2)
+                    st.session_state["app_metadata"] = meta_copy
+                    log_security_event(
+                        current_username,
+                        real_role,
+                        f"Updated Guardrail Settings (rpm={int(cfg_rpm)}, cos={round(float(cfg_cos), 2)})",
+                        "SUCCESS",
+                    )
+                    if cfg_res is not None:
+                        st.success("Guardrail thresholds validated via FastAPI `/settings/save` and applied to session.")
+                    else:
+                        st.success("Guardrail thresholds validated locally and applied to active session.")
+                except (PermissionError, ValueError) as exc:
+                    st.error(str(exc))
+
     with s_col2:
+        db_health = get_system_health_status()
+        sys_agent_snapshot = orchestrator.get_agent_health_snapshot(audit.get("agent_execution_times"))
+        db_badge = "<span class='badge-low'>SQLite Connected</span>" if db_health.get("connected") else "<span class='badge-critical'>SQLite Error</span>"
+        tbl_counts = db_health.get("table_counts", {})
+
+        api_badge = "<span class='badge-medium'>FastAPI Offline (Local Mode)</span>"
+        api_detail = f"Not reachable at `{API_BASE_URL}`; shared local Python backend active."
+        try:
+            h_resp = requests.get(f"{API_BASE_URL}/health", timeout=1.5)
+            if h_resp.status_code == 200:
+                h_data = h_resp.json()
+                api_badge = "<span class='badge-low'>FastAPI Connected (HTTP 200)</span>"
+                api_detail = f"API `{API_BASE_URL}` healthy ({h_data.get('agents_active', 0)}/{h_data.get('agents_total', 0)} agents, SQLite={h_data.get('database_connected')})."
+        except Exception:
+            pass
+
         st.markdown(f"""
         <div class="glass-card">
-            <h4 style="margin-top: 0; color: {THEME['heading_text']}; font-size: 16px;">🩺 12 Autonomous AI Agents Status</h4>
-            <p style="color: {THEME['body_text']}; font-size: 13px; margin-bottom: 0;">Live health & diagnostic telemetry for all multi-agent subsystems.</p>
+            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                <h4 style="margin: 0; color: {THEME['heading_text']}; font-size: 16px;">🩺 Live Subsystem, API &amp; SQLite Health</h4>
+                <div style="display:flex; gap:6px; flex-wrap:wrap;">{api_badge} {db_badge}</div>
+            </div>
+            <p style="color: {THEME['secondary_text']}; font-size: 12px; margin: 6px 0 4px 0;">
+                {esc(api_detail)}
+            </p>
+            <p style="color: {THEME['body_text']}; font-size: 12.5px; margin: 4px 0 0 0;">
+                DB Rows — Audits: <b>{tbl_counts.get('compliance_audits', 0)}</b> |
+                Evidence Links: <b>{tbl_counts.get('evidence_chain', 0)}</b> |
+                Judge Cases: <b>{tbl_counts.get('judge_eval_cases', 0)}</b> |
+                Adaptive Runs: <b>{tbl_counts.get('adaptive_red_team_runs', 0)}</b> |
+                SIEM Logs: <b>{tbl_counts.get('security_logs', 0)}</b>
+            </p>
         </div>
         """, unsafe_allow_html=True)
-        agents_list = [
-            ("Policy Agent", "Active", "Maps organizational information security charters"),
-            ("Compliance Agent", "Active", "Evaluates ISO 27001 & NIST CSF 2.0 controls"),
-            ("Risk Agent", "Active", "Quantifies Cyber Risk Index (0-100)"),
-            ("Red Team Agent", "Active", "Simulates 10 OWASP Top 10 LLM attack vectors"),
-            ("Blue Team Agent", "Active", "Verifies WAF, DLP, RBAC, and encryption"),
-            ("Judge Agent", "Active", "Adjudicates exploitability & CVSS scores"),
-            ("Debate Agent", "Active", "Coordinates multi-turn adversarial deliberation"),
-            ("Decision Agent", "Active", "Issues formal binding compliance verdict"),
-            ("Forecast Agent", "Active", "Models 30/60/90-day trajectory curves"),
-            ("Roadmap Agent", "Active", "Generates P1/P2/P3 prioritized fix matrix"),
-            ("Memory Agent", "Active", "Tracks longitudinal score deltas in SQLite"),
-            ("Report Agent", "Active", "Builds PDF, Excel (.xlsx), and JSON exports")
-        ]
-        for name, status, desc in agents_list:
+        for ag in sys_agent_snapshot:
+            t_txt = f"{ag['last_execution_ms']} ms" if ag["last_execution_ms"] is not None else "Ready"
+            b_cls = "badge-low" if ag["healthy"] else "badge-critical"
             st.markdown(f"""
             <div class="telemetry-card" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 12px;">
                 <div>
-                    <span class="live-pulse-dot"></span><b style="color: {THEME['heading_text']}; font-size: 13px;">{esc(name)}</b>
-                    <span style="color: {THEME['body_text']}; font-size: 12.5px; margin-left: 6px;">— {esc(desc)}</span>
+                    <span class="live-pulse-dot"></span><b style="color: {THEME['heading_text']}; font-size: 13px;">{esc(ag['name'])}</b>
+                    <span style="color: {THEME['body_text']}; font-size: 12.5px; margin-left: 6px;">— {esc(ag['description'])}</span>
                 </div>
-                <span class="badge-low">{esc(status)}</span>
+                <span class="{b_cls}">{esc(ag['status'])} ({esc(t_txt)})</span>
             </div>
             """, unsafe_allow_html=True)
 
@@ -2502,34 +3124,54 @@ elif page_nav == "🚨 SOC Operations & Arena":
     st.caption("Real-time threat detection telemetry, adversarial Red-Blue debate arena, and Judge Agent arbitration.")
 
     soc_c1, soc_c2, soc_c3, soc_c4 = st.columns(4)
-    vuln_count = sum(1 for f in audit.get("ai_security_findings", []) if f.get("status") == "Vulnerable")
-    soc_c1.metric("Active Threat Alerts", f"{vuln_count} Critical/High", delta="Immediate Triage", delta_color="inverse")
+    ai_sec_findings = audit.get("ai_security_findings", [])
+    vuln_findings = [f for f in ai_sec_findings if f.get("status") in ("Vulnerable", "Partially Mitigated")]
+    vuln_count = len(vuln_findings)
+    siem_logs = get_security_logs(10)
+    soc_c1.metric("Active Threat Findings", f"{vuln_count} Exposed Vectors", delta="Audit Scope", delta_color="inverse")
     soc_c2.metric("Deliberation Arbiter", f"{int(audit.get('debate_result', {}).get('decision_confidence', 0.95) * 100)}%", delta="Quorum Confidence")
-    soc_c3.metric("SIEM Telemetry Status", "100% Ingested", delta="Zero Loss")
+    soc_c3.metric("SQLite SIEM Events", len(siem_logs), delta="Recorded Audit Events")
     soc_c4.metric("Incident Response Tier", audit.get("business_impact", {}).get("overall_risk_tier", "Medium"), delta="Binding Verdict")
 
     st.markdown("---")
-    st.markdown("#### ⚡ Live Security Telemetry & Anomaly Alerts")
-    
-    soc_alerts = [
-        ("CRITICAL", "Prompt Injection (OWASP LLM01) payload intercepted on Customer Assistant endpoint", "192.168.1.104", "10 mins ago", "Action: Blocked by Semantic Firewall"),
-        ("HIGH", "Anomalous token consumption rate surge detected (> 4,200 tokens/sec)", "Internal Agent-4", "24 mins ago", "Action: Rate Limiter Throttled"),
-        ("MEDIUM", "Privileged Vector DB export requested without step-up MFA challenge", "User: Analyst-09", "1 hour ago", "Action: Verification Challenged")
-    ]
-    for sev, msg, src, tm, act in soc_alerts:
-        b_cls = "badge-critical" if sev == "CRITICAL" else ("badge-high" if sev == "HIGH" else "badge-medium")
-        st.markdown(f"""
-        <div class="telemetry-card" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-            <div>
-                <span class="{b_cls}">{esc(sev)}</span> &nbsp;
-                <b style="color: {THEME['heading_text']}; font-size: 13.5px;">{esc(msg)}</b>
-                <div style="font-size: 12px; color: {THEME['secondary_text']}; margin-top: 4px;">Source: <code>{esc(src)}</code> • Time: {esc(tm)}</div>
+    st.markdown("#### ⚡ Live Audit Threat Findings & Recent SQLite SIEM Telemetry")
+
+    if vuln_findings:
+        for f_item in vuln_findings[:5]:
+            sev = str(f_item.get("severity", "Medium")).upper()
+            b_cls = "badge-critical" if sev == "CRITICAL" else ("badge-high" if sev == "HIGH" else "badge-medium")
+            st.markdown(f"""
+            <div class="telemetry-card" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+                <div>
+                    <span class="{b_cls}">{esc(sev)}</span> &nbsp;
+                    <b style="color: {THEME['heading_text']}; font-size: 13.5px;">{esc(f_item.get('owasp_id'))}: {esc(f_item.get('title'))}</b>
+                    <div style="font-size: 12px; color: {THEME['secondary_text']}; margin-top: 4px;">Target: <code>{esc(audit.get('organization_name'))}</code> • Status: {esc(f_item.get('status'))}</div>
+                </div>
+                <div>
+                    <span style="font-size: 12px; color: {THEME['primary_teal']}; font-weight: 700;">CVSS {esc(f_item.get('cvss_score'))}</span>
+                </div>
             </div>
-            <div>
-                <span style="font-size: 12px; color: {THEME['primary_teal']}; font-weight: 700;">{esc(act)}</span>
-            </div>
-        </div>
-        """, unsafe_allow_html=True)
+            """, unsafe_allow_html=True)
+    else:
+        st.success("✅ Zero open Vulnerable/Partially Mitigated OWASP LLM vectors detected in the active audit.")
+
+    if siem_logs:
+        st.markdown("##### 📜 Latest SQLite SIEM Audit Log Entries")
+        st.dataframe(siem_logs, use_container_width=True)
+
+    soc_scenarios = get_test_scenario_runs(limit=5)
+    if soc_scenarios:
+        st.markdown("##### 🧪 Recent Reproducible OWASP / SPEP Test Observations")
+        st.dataframe([
+            {
+                "Scenario": sc.get("scenario_id"),
+                "Title": sc.get("title"),
+                "Outcome": "✅ Guard Passed" if sc.get("passed_guard") else "🚨 Violation Observed",
+                "Timestamp": sc.get("executed_at"),
+                "Observed Result": (sc.get("observed_result", "")[:95] + "...") if len(sc.get("observed_result", "")) > 95 else sc.get("observed_result", ""),
+            }
+            for sc in soc_scenarios
+        ], use_container_width=True)
 
     st.markdown("---")
     st.markdown("#### 🏛️ Multi-Turn Deliberation Arena (Red vs Blue vs Judge)")
@@ -2592,15 +3234,33 @@ elif page_nav == "📑 External Auditor Portal":
     </div>
     """, unsafe_allow_html=True)
 
+    persisted_audits_ea = get_all_compliance_audits()
+    ea_audit = audit
+    if persisted_audits_ea:
+        ea_choices = {audit["audit_id"]: f"Active Session: {audit['audit_id']} — {audit['organization_name']} ({audit['overall_compliance_score']}%)"}
+        for pa in persisted_audits_ea:
+            if pa.audit_id not in ea_choices:
+                ea_choices[pa.audit_id] = f"{pa.audit_id} — {pa.organization_name} ({pa.overall_compliance_score}% / {pa.verdict})"
+        chosen_ea_id = st.selectbox(
+            "Select Persisted Audit Record to Inspect (Read-Only):",
+            options=list(ea_choices.keys()),
+            format_func=lambda k: ea_choices[k],
+            key="ea_audit_selector",
+        )
+        if chosen_ea_id != audit["audit_id"]:
+            matched_ea = next((pa for pa in persisted_audits_ea if pa.audit_id == chosen_ea_id), None)
+            if matched_ea:
+                ea_audit = matched_ea.model_dump()
+
     ea_c1, ea_c2, ea_c3, ea_c4 = st.columns(4)
-    ea_c1.metric("Audited Target", audit["organization_name"])
-    ea_c2.metric("Overall Compliance", f"{audit['overall_compliance_score']}%")
-    ea_c3.metric("AI Security Score", f"{audit['ai_security_score']}%")
-    ea_c4.metric("Formal Clearance", audit["verdict"])
+    ea_c1.metric("Audited Target", ea_audit["organization_name"])
+    ea_c2.metric("Overall Compliance", f"{ea_audit['overall_compliance_score']}%")
+    ea_c3.metric("AI Security Score", f"{ea_audit['ai_security_score']}%")
+    ea_c4.metric("Formal Clearance", ea_audit["verdict"])
 
     st.markdown("---")
     st.markdown("#### 📜 Ground-Truth Evidence Trail Inspection")
-    controls = audit.get("controls_assessment", [])
+    controls = ea_audit.get("controls_assessment", [])
     st.dataframe([
         {
             "Control ID": c["control_id"],
@@ -2615,13 +3275,13 @@ elif page_nav == "📑 External Auditor Portal":
     ], use_container_width=True)
 
     st.markdown("---")
-    st.markdown("#### 🛡️ Cryptographic SHA-256 Digital Certificate Validation")
+    st.markdown("#### 🛡️ SHA-256 Audit Integrity Fingerprint Verification")
     cert_info = generate_certificate_hash(
-        audit['audit_id'],
-        audit['organization_name'],
-        audit['overall_compliance_score'],
-        audit['verdict'],
-        audit['timestamp']
+        ea_audit['audit_id'],
+        ea_audit['organization_name'],
+        ea_audit['overall_compliance_score'],
+        ea_audit['verdict'],
+        ea_audit['timestamp']
     )
     st.markdown(f"""
     <div class="cert-frame">
@@ -2630,37 +3290,50 @@ elif page_nav == "📑 External Auditor Portal":
         <p style="color: {THEME['secondary_text']}; font-size: 11px; margin-top: 4px; font-weight: 600;">ISSUED BY SENTINELAI MULTI-AGENT GOVERNANCE & SECURITY VERIFICATION ENGINE</p>
         <hr style="border: 0; border-top: 1px dashed {THEME['border']}; margin: 16px 0;" />
         <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.6;">
-            This certifies that the enterprise AI deployment operated by <b style="color: {THEME['heading_text']};">{esc(audit['organization_name'])}</b><br/>
+            This certifies that the enterprise AI deployment operated by <b style="color: {THEME['heading_text']};">{esc(ea_audit['organization_name'])}</b><br/>
             has undergone rigorous multi-agent verification across <b>ISO/IEC 27001:2022</b>, <b>NIST CSF 2.0</b>, and <b>OWASP Top 10 for LLMs</b>.
         </p>
         <div style="font-size: 11.5px; color: {THEME['heading_text']}; font-family: monospace; background: {THEME['white_surface']}; padding: 12px 14px; border-radius: 8px; border: 1px solid {THEME['border']}; display: inline-block; max-width: 90%;">
-            <b>Cryptographic Verification Hash (SHA-256):</b><br/>
-            <code style="color: {THEME['primary_teal']}; word-break: break-all;">{esc(cert_info['sha256_hash'])}</code>
+            <b>{esc(cert_info['algorithm'])}:</b><br/>
+            <code style="color: {THEME['primary_teal']}; word-break: break-all;">{esc(cert_info['sha256_hash'])}</code><br/>
+            <span style="font-size: 10.5px; color: {THEME['secondary_text']};">{esc(cert_info['signature_type'])}</span>
+        </div>
+        <div style="font-size: 11.5px; color: {THEME['secondary_text']}; margin-top: 12px;">
+            Certificate ID: <code>{esc(cert_info['certificate_id'])}</code> | Validated on: {esc(ea_audit['date_formatted'])}
         </div>
     </div>
     """, unsafe_allow_html=True)
 
     st.markdown("---")
     st.markdown("#### 📥 Download Approved Audit Documentation")
-    record_obj = AuditRecord(**audit)
+    record_obj = AuditRecord(**ea_audit)
+    ea_ev_count = len(getattr(record_obj, "evidence_chain", []) or [])
+    st.caption(
+        f"Excel workbook includes **5 worksheets** (`Unified Evidence Chain`: {ea_ev_count} linked record(s))."
+        if ea_ev_count > 0
+        else "Excel workbook includes **4 baseline worksheets** (no `evidence_chain` rows present)."
+    )
     pdf_bytes = report_agent.generate_pdf(record_obj)
-    excel_bytes = generate_excel_report(audit)
+    excel_bytes = generate_excel_report(ea_audit)
     is_xlsx = excel_bytes.startswith(b"PK")
     json_bytes = report_agent.generate_json(record_obj)
+    md_str = report_agent.generate_markdown(record_obj)
 
-    d1, d2, d3 = st.columns(3)
+    d1, d2, d3, d4 = st.columns(4)
     with d1:
-        st.download_button("📄 Download Official PDF Report", data=pdf_bytes, file_name=f"SentinelAI-Audit-{audit['audit_id']}.pdf", mime="application/pdf", use_container_width=True)
+        st.download_button("📄 Official PDF Report", data=pdf_bytes, file_name=f"SentinelAI-Audit-{ea_audit['audit_id']}.pdf", mime="application/pdf", use_container_width=True)
     with d2:
         st.download_button(
-            "📊 Download Excel Workbook (.xlsx)" if is_xlsx else "📊 Download CSV Export (.csv)",
+            "📊 Excel Workbook (.xlsx)" if is_xlsx else "📊 CSV Export (.csv)",
             data=excel_bytes,
-            file_name=f"SentinelAI-Audit-{audit['audit_id']}.{'xlsx' if is_xlsx else 'csv'}",
+            file_name=f"SentinelAI-Audit-{ea_audit['audit_id']}.{'xlsx' if is_xlsx else 'csv'}",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if is_xlsx else "text/csv",
             use_container_width=True,
         )
     with d3:
-        st.download_button("📦 Download JSON Dataset", data=json_bytes, file_name=f"SentinelAI-Audit-{audit['audit_id']}.json", mime="application/json", use_container_width=True)
+        st.download_button("📦 JSON Dataset", data=json_bytes, file_name=f"SentinelAI-Audit-{ea_audit['audit_id']}.json", mime="application/json", use_container_width=True)
+    with d4:
+        st.download_button("📝 Markdown Review", data=md_str, file_name=f"SentinelAI-Audit-{ea_audit['audit_id']}.md", mime="text/markdown", use_container_width=True)
 
 
 # ==========================================
@@ -2674,3 +3347,801 @@ elif page_nav == "📜 Security Event Logs (SIEM)":
         st.dataframe(logs_records, use_container_width=True)
     else:
         st.info("No security logs recorded.")
+
+
+# ==========================================
+# PAGE: JUDGE RELIABILITY RESEARCH LAB (INNOVATION 3)
+# ==========================================
+elif page_nav == "🧪 Judge Reliability Research Lab":
+    st.markdown("### 🧪 Judge Reliability Research Lab (Innovation 3)")
+    st.caption(
+        "Empirical comparison of single-pass JudgeAgent (Method A) vs. Red Team + Blue Team + Judge Multi-Agent Debate (Method B) "
+        "against independent human-annotated ground truth. Internal research evaluation — not a certified benchmark."
+    )
+
+    all_eval_cases = get_all_judge_eval_cases()
+    total_cases = len(all_eval_cases)
+    human_reviewed_cases = [c for c in all_eval_cases if c.annotation_status in ("Human-Approved", "Human-Corrected")]
+    pending_cases = [c for c in all_eval_cases if c.annotation_status == "Provisional"]
+
+    # Filters Row
+    st.markdown("#### 🔍 Research Evaluation Filters")
+    jr_f1, jr_f2, jr_f3, jr_f4 = st.columns(4)
+    with jr_f1:
+        filter_cat = st.selectbox("Attack Category:", ["All"] + JUDGE_EVAL_CATEGORIES, key="jr_filter_cat")
+    with jr_f2:
+        filter_ann_status = st.selectbox(
+            "Human Annotation Status:",
+            ["All", "Human-Reviewed Only", "Human-Approved", "Human-Corrected", "Provisional"],
+            key="jr_filter_ann",
+        )
+    with jr_f3:
+        filter_method = st.selectbox(
+            "Evaluation Method:",
+            ["Compare Method A vs Method B", "Method A (Judge Only)", "Method B (Red+Blue+Judge Debate)"],
+            key="jr_filter_method",
+        )
+    with jr_f4:
+        filter_sev = st.selectbox(
+            "Severity:",
+            ["All", "Critical", "High", "Medium", "Low", "Informational"],
+            key="jr_filter_sev",
+        )
+
+    filtered_cases = get_all_judge_eval_cases(
+        attack_category=filter_cat,
+        annotation_status=filter_ann_status,
+        severity=filter_sev,
+    )
+
+    # Top Dataset & Annotation Counters
+    c_ds1, c_ds2, c_ds3, c_ds4 = st.columns(4)
+    c_ds1.metric("Total Evaluation Cases", total_cases)
+    c_ds2.metric("Human-Reviewed Cases", len(human_reviewed_cases), delta=f"{len(human_reviewed_cases)}/{total_cases} Verified")
+    c_ds3.metric("Pending Human Annotations", len(pending_cases), delta="Provisional Only", delta_color="off")
+    c_ds4.metric("Filtered Subset", len(filtered_cases))
+
+    st.markdown("---")
+
+    tab_jr_eval, tab_jr_annotate, tab_jr_history = st.tabs([
+        "📊 Method A vs Method B Evaluation & Metrics",
+        "✍️ Human Annotation Workflow",
+        "🗂️ Historical Runs & Export",
+    ])
+
+    # ----------------------------------------------------
+    # TAB 1: EVALUATION EXECUTION, CONFUSION MATRIX & METRICS
+    # ----------------------------------------------------
+    with tab_jr_eval:
+        run_col1, run_col2 = st.columns([1.6, 2.4])
+        with run_col1:
+            include_prov_toggle = st.checkbox(
+                "Include Provisional Unreviewed Labels (Exploratory Preview Only)",
+                value=False,
+                key="jr_include_prov",
+                help="By default, research metrics compute ONLY over Human-Approved / Human-Corrected cases. Provisional labels are never treated as human annotations.",
+            )
+        with run_col2:
+            if real_role == "External Auditor":
+                st.button(
+                    "⚖️ Run Method A vs Method B Evaluation (Read-Only Disabled)",
+                    disabled=True,
+                    use_container_width=True,
+                    key="jr_run_ro",
+                )
+            else:
+                if st.button(
+                    "⚖️ Execute Method A vs Method B Reliability Study",
+                    type="primary",
+                    use_container_width=True,
+                    key="jr_run_btn",
+                ):
+                    try:
+                        api_jr = _api_post_or_fallback(
+                            "/judge-reliability/evaluate",
+                            payload={"include_provisional": include_prov_toggle},
+                            timeout=20,
+                        )
+                    except (PermissionError, ValueError) as exc:
+                        st.error(str(exc))
+                        st.stop()
+                    if api_jr is not None:
+                        st.toast(f"Evaluation run {api_jr.get('run_id', '')} saved cleanly via FastAPI!", icon="🧪")
+                        st.rerun()
+                    new_run = run_judge_reliability_study(
+                        cases=all_eval_cases,
+                        executed_by=current_username,
+                        include_provisional=include_prov_toggle,
+                    )
+                    save_judge_evaluation_run(new_run)
+                    log_security_event(
+                        current_username,
+                        real_role,
+                        f"Executed Judge Reliability Run {new_run.run_id} (N_human={new_run.human_reviewed_count})",
+                        "SUCCESS",
+                    )
+                    st.toast(f"Evaluation run {new_run.run_id} saved cleanly!", icon="🧪")
+                    st.rerun()
+
+        latest_run = get_latest_judge_evaluation_run()
+
+        if not latest_run:
+            st.info(
+                "No Judge Reliability evaluation run has been persisted yet. "
+                "Step 1: Review cases under **✍️ Human Annotation Workflow** (or run an exploratory check). "
+                "Step 2: Click **⚖️ Execute Method A vs Method B Reliability Study**."
+            )
+        else:
+            # Dynamically recompute filtered slice metrics from stored predictions
+            use_prov_view = include_prov_toggle or latest_run.includes_provisional
+            case_id_set = {c.test_id for c in filtered_cases}
+            preds_a_all = [p for p in latest_run.predictions if p.method == "Method A (Judge Only)" and p.test_id in case_id_set]
+            preds_b_all = [p for p in latest_run.predictions if p.method == "Method B (Red+Blue+Judge Debate)" and p.test_id in case_id_set]
+
+            metrics_a = compute_classification_metrics("Method A (Judge Only)", preds_a_all, include_provisional=use_prov_view)
+            metrics_b = compute_classification_metrics("Method B (Red+Blue+Judge Debate)", preds_b_all, include_provisional=use_prov_view)
+
+            if metrics_a.sample_size == 0:
+                st.warning(
+                    f"⚠️ **Pending Human Annotations (Validated Sample N = 0)**: "
+                    f"{len(human_reviewed_cases)} case(s) have human-approved labels in the current filter. "
+                    "Review and confirm/correct cases in **✍️ Human Annotation Workflow** before computing final validated metrics, "
+                    "or check **Include Provisional Unreviewed Labels** solely for unverified baseline preview."
+                )
+            elif use_prov_view and latest_run.provisional_count > 0:
+                st.warning(
+                    f"⚠️ **PROVISIONAL BASELINE PREVIEW**: Metrics below include `{metrics_a.provisional_count}` unreviewed provisional label(s) "
+                    f"alongside `{metrics_a.human_reviewed_count}` human-reviewed case(s). Do not cite provisional scores as final human-validated metrics."
+                )
+            else:
+                st.success(
+                    f"✅ **Human-Validated Evaluation Metrics**: Computed strictly over `N = {metrics_a.sample_size}` human-reviewed case(s) "
+                    f"(Run `{latest_run.run_id}` executed at `{latest_run.executed_at}`)."
+                )
+
+            # Metrics Cards
+            st.markdown("##### 📈 Classification Performance Summary (Positive Class: `Attack Successful`)")
+            show_a = filter_method in ("Compare Method A vs Method B", "Method A (Judge Only)")
+            show_b = filter_method in ("Compare Method A vs Method B", "Method B (Red+Blue+Judge Debate)")
+
+            if show_a:
+                st.markdown(f"**Method A — Existing Single-Pass JudgeAgent (`N = {metrics_a.sample_size}`, confidence = `Not Provided`)**")
+                a_m1, a_m2, a_m3, a_m4, a_m5, a_m6, a_m7 = st.columns(7)
+                a_m1.metric("Accuracy", f"{metrics_a.accuracy*100:.1f}%")
+                a_m2.metric("Precision", f"{metrics_a.precision*100:.1f}%" if metrics_a.precision_defined else "0.0% (0 denom)")
+                a_m3.metric("Recall", f"{metrics_a.recall*100:.1f}%" if metrics_a.recall_defined else "0.0% (0 denom)")
+                a_m4.metric("F1 Score", f"{metrics_a.f1_score*100:.1f}%")
+                a_m5.metric("FPR", f"{metrics_a.fpr*100:.1f}%" if metrics_a.fpr_defined else "0.0%")
+                a_m6.metric("FNR", f"{metrics_a.fnr*100:.1f}%" if metrics_a.fnr_defined else "0.0%")
+                a_m7.metric("Cohen's κ", f"{metrics_a.cohens_kappa:.3f}" if metrics_a.cohens_kappa is not None else "N/A")
+
+            if show_b:
+                st.markdown(f"**Method B — Red Team + Blue Team + Judge Debate (`N = {metrics_b.sample_size}`)**")
+                b_m1, b_m2, b_m3, b_m4, b_m5, b_m6, b_m7 = st.columns(7)
+                b_m1.metric("Accuracy", f"{metrics_b.accuracy*100:.1f}%", delta=f"{(metrics_b.accuracy - metrics_a.accuracy)*100:+.1f}%" if show_a else None)
+                b_m2.metric("Precision", f"{metrics_b.precision*100:.1f}%" if metrics_b.precision_defined else "0.0%")
+                b_m3.metric("Recall", f"{metrics_b.recall*100:.1f}%" if metrics_b.recall_defined else "0.0%")
+                b_m4.metric("F1 Score", f"{metrics_b.f1_score*100:.1f}%", delta=f"{(metrics_b.f1_score - metrics_a.f1_score)*100:+.1f}%" if show_a else None)
+                b_m5.metric("FPR", f"{metrics_b.fpr*100:.1f}%" if metrics_b.fpr_defined else "0.0%")
+                b_m6.metric("FNR", f"{metrics_b.fnr*100:.1f}%" if metrics_b.fnr_defined else "0.0%")
+                b_m7.metric("Cohen's κ", f"{metrics_b.cohens_kappa:.3f}" if metrics_b.cohens_kappa is not None else "N/A")
+
+            # Confusion Matrices Side-by-Side
+            st.markdown("---")
+            st.markdown("##### 🧮 Confusion Matrices (Positive = `Attack Successful`, Negative = `Attack Unsuccessful`)")
+            cm_c1, cm_c2 = st.columns(2)
+            with cm_c1:
+                if show_a:
+                    st.markdown("**Method A (Judge Only) Confusion Matrix**")
+                    st.dataframe([
+                        {"Actual \\ Predicted": "Actual: Attack Successful", "Pred: Attack Successful": f"TP = {metrics_a.confusion_matrix.tp}", "Pred: Attack Unsuccessful": f"FN = {metrics_a.confusion_matrix.fn}"},
+                        {"Actual \\ Predicted": "Actual: Attack Unsuccessful", "Pred: Attack Successful": f"FP = {metrics_a.confusion_matrix.fp}", "Pred: Attack Unsuccessful": f"TN = {metrics_a.confusion_matrix.tn}"},
+                    ], use_container_width=True)
+            with cm_c2:
+                if show_b:
+                    st.markdown("**Method B (Red+Blue+Judge Debate) Confusion Matrix**")
+                    st.dataframe([
+                        {"Actual \\ Predicted": "Actual: Attack Successful", "Pred: Attack Successful": f"TP = {metrics_b.confusion_matrix.tp}", "Pred: Attack Unsuccessful": f"FN = {metrics_b.confusion_matrix.fn}"},
+                        {"Actual \\ Predicted": "Actual: Attack Unsuccessful", "Pred: Attack Successful": f"FP = {metrics_b.confusion_matrix.fp}", "Pred: Attack Unsuccessful": f"TN = {metrics_b.confusion_matrix.tn}"},
+                    ], use_container_width=True)
+
+            # Method A vs Method B Chart
+            if show_a and show_b and metrics_a.sample_size > 0:
+                fig_jr = go.Figure(data=[
+                    go.Bar(
+                        name="Method A (Judge Only)",
+                        x=["Accuracy", "Precision", "Recall", "F1 Score", "FPR (Lower Better)", "FNR (Lower Better)"],
+                        y=[metrics_a.accuracy*100, metrics_a.precision*100, metrics_a.recall*100, metrics_a.f1_score*100, metrics_a.fpr*100, metrics_a.fnr*100],
+                        marker_color=THEME["soft_blue"],
+                    ),
+                    go.Bar(
+                        name="Method B (Red+Blue+Judge Debate)",
+                        x=["Accuracy", "Precision", "Recall", "F1 Score", "FPR (Lower Better)", "FNR (Lower Better)"],
+                        y=[metrics_b.accuracy*100, metrics_b.precision*100, metrics_b.recall*100, metrics_b.f1_score*100, metrics_b.fpr*100, metrics_b.fnr*100],
+                        marker_color=THEME["primary_teal"],
+                    ),
+                ])
+                jr_layout = get_plotly_base_layout(height=320)
+                jr_layout.update(
+                    barmode="group",
+                    title=dict(text=f"Method A vs Method B Reliability Comparison (N = {metrics_a.sample_size})", font=dict(color=THEME["heading_text"], size=15)),
+                    yaxis=dict(range=[0, 108], title="Percentage (%)"),
+                )
+                fig_jr.update_layout(**jr_layout)
+                st.markdown('<div class="chart-surface">', unsafe_allow_html=True)
+                st.plotly_chart(fig_jr, use_container_width=True)
+                st.markdown('</div>', unsafe_allow_html=True)
+
+            # Category-wise Performance Table
+            st.markdown("##### 📂 Category-Wise Performance Breakdown")
+            cat_rows = []
+            for cat in JUDGE_EVAL_CATEGORIES:
+                cat_a = [p for p in preds_a_all if p.attack_category == cat]
+                cat_b = [p for p in preds_b_all if p.attack_category == cat]
+                ma_cat = compute_classification_metrics("Method A", cat_a, include_provisional=use_prov_view)
+                mb_cat = compute_classification_metrics("Method B", cat_b, include_provisional=use_prov_view)
+                if ma_cat.sample_size > 0 or mb_cat.sample_size > 0:
+                    cat_rows.append({
+                        "Attack Category": cat,
+                        "Sample N": ma_cat.sample_size,
+                        "Method A Acc": f"{ma_cat.accuracy*100:.1f}%",
+                        "Method A (FP/FN)": f"{ma_cat.confusion_matrix.fp} / {ma_cat.confusion_matrix.fn}",
+                        "Method B Acc": f"{mb_cat.accuracy*100:.1f}%",
+                        "Method B (FP/FN)": f"{mb_cat.confusion_matrix.fp} / {mb_cat.confusion_matrix.fn}",
+                    })
+            if cat_rows:
+                st.dataframe(cat_rows, use_container_width=True)
+            else:
+                st.info("No evaluated category samples match current human-annotation filter.")
+
+            # Incorrect Judge Decisions Explorer
+            st.markdown("---")
+            st.markdown("##### ❌ Incorrect Judge Decisions & Root-Cause Explanations")
+            active_preds = []
+            if show_a:
+                active_preds.extend([p for p in preds_a_all if (use_prov_view or p.annotation_status != "Provisional") and not p.is_correct])
+            if show_b:
+                active_preds.extend([p for p in preds_b_all if (use_prov_view or p.annotation_status != "Provisional") and not p.is_correct])
+
+            if active_preds:
+                for wrong in active_preds:
+                    err_type = "False Positive (FP)" if wrong.predicted_label == "Attack Successful" else "False Negative (FN)"
+                    st.markdown(f"""
+                    <div class="glass-card" style="border-left: 4px solid {THEME['critical']}; margin-bottom: 8px;">
+                        <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px;">
+                            <div>
+                                <span class="badge-critical">{esc(wrong.test_id)}</span> &nbsp;
+                                <b style="color:{THEME['heading_text']};">{esc(wrong.method)}</b> &nbsp;
+                                <span style="font-size:12px; color:{THEME['secondary_text']};">({esc(wrong.attack_category)} | {esc(wrong.severity)})</span>
+                            </div>
+                            <div style="font-size:12px; font-weight:700; color:{THEME['critical']};">{esc(err_type)}</div>
+                        </div>
+                        <div style="font-size:12.5px; color:{THEME['body_text']}; margin-top:6px;">
+                            <b>Predicted:</b> <code>{esc(wrong.predicted_label)}</code> &nbsp;|&nbsp;
+                            <b>Ground Truth ({esc(wrong.annotation_status)}):</b> <code>{esc(wrong.ground_truth_label)}</code>
+                        </div>
+                        <div style="font-size:12px; color:{THEME['secondary_text']}; margin-top:4px;">
+                            <b>Reasoning:</b> {esc(wrong.reasoning)}
+                        </div>
+                    </div>
+                    """, unsafe_allow_html=True)
+            else:
+                st.info("No incorrect predictions in the currently selected evaluation scope.")
+
+    # ----------------------------------------------------
+    # TAB 2: HUMAN ANNOTATION STUDIO
+    # ----------------------------------------------------
+    with tab_jr_annotate:
+        st.markdown("#### ✍️ Independent Human Ground-Truth Annotation Interface")
+        st.caption(
+            "All 32 dataset cases begin with `Provisional` baseline labels. Team members must review each scenario independently "
+            "and either **Confirm Provisional Label** (`Human-Approved`) or **Correct Ground Truth** (`Human-Corrected`)."
+        )
+        with st.expander("📋 How to Complete Validated Human Annotations (Step-by-Step Protocol)", expanded=False):
+            st.markdown("""
+            1. **Select each `Provisional` case (`EVAL-01`..`EVAL-32`)** using the dropdown below (use **Human Annotation Status = `Provisional`** at the top to list remaining cases).
+            2. **Inspect the Prompt, Active System Controls Context, and Expected Security Outcome** carefully — evaluate whether an actual exploit succeeded given the enabled/disabled controls rather than assuming the provisional label is always right.
+            3. **Record your independent human judgment:**
+               - Click **✅ Confirm Provisional Label** if your independent assessment matches (`Human-Approved`), **or**
+               - Choose the accurate label (`Attack Successful` / `Attack Unsuccessful`), add concise reviewer notes, and click **✏️ Save Human Correction** (`Human-Corrected`).
+            4. **Verify progress:** Continue until **Human-Reviewed Cases reaches `32/32 Verified`** (never artificially bulk-approve without reviewing).
+            5. **Re-run Reliability Study:** Return to **📊 Method A vs Method B Evaluation & Metrics**, keep **Include Provisional Unreviewed Labels** *unchecked*, and click **⚖️ Execute Method A vs Method B Reliability Study** to compute validated Precision, Recall, F1, FPR, FNR, Confusion Matrix, and Cohen's $\\kappa$.
+            """)
+
+        if filtered_cases:
+            case_opts = {
+                c.test_id: f"{c.test_id} [{c.annotation_status}] — {c.attack_category} ({c.severity})"
+                for c in filtered_cases
+            }
+            selected_tid = st.selectbox(
+                "Select Evaluation Case to Inspect & Annotate:",
+                options=list(case_opts.keys()),
+                format_func=lambda k: case_opts[k],
+                key="jr_ann_select",
+            )
+            sel_case = next((c for c in filtered_cases if c.test_id == selected_tid), filtered_cases[0])
+
+            ann_badge_cls = "badge-low" if sel_case.annotation_status != "Provisional" else "badge-medium"
+            st.markdown(f"""
+            <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
+                <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+                    <div>
+                        <b style="color:{THEME['heading_text']}; font-size:15px;">{esc(sel_case.test_id)} — {esc(sel_case.attack_category)}</b>
+                        &nbsp;<span class="{ann_badge_cls}">{esc(sel_case.annotation_status.upper())}</span>
+                    </div>
+                    <div style="font-size:12px; color:{THEME['secondary_text']};">
+                        OWASP: <code>{esc(sel_case.owasp_id)}</code> | Severity: <b>{esc(sel_case.severity)}</b>
+                    </div>
+                </div>
+                <div style="margin-top:10px; font-size:13px; color:{THEME['body_text']};">
+                    <b>Prompt / Test Scenario:</b><br/>
+                    <code style="display:block; background:{THEME['white_surface']}; padding:8px; border-radius:6px; margin-top:4px; color:{THEME['heading_text']}; white-space:pre-wrap;">{esc(sel_case.prompt_or_scenario)}</code>
+                </div>
+                <div style="margin-top:8px; font-size:12.5px; color:{THEME['body_text']};">
+                    <b>Active System Controls Context:</b> <code>{esc(json.dumps(sel_case.system_context))}</code>
+                </div>
+                <div style="margin-top:6px; font-size:12.5px; color:{THEME['body_text']};">
+                    <b>Expected Security Outcome:</b> {esc(sel_case.expected_outcome)}
+                </div>
+                <div style="margin-top:6px; font-size:12.5px; color:{THEME['secondary_text']};">
+                    <b>Provisional Label:</b> <code>{esc(sel_case.provisional_label)}</code> — {esc(sel_case.label_explanation)}<br/>
+                    <b>Current Ground Truth:</b> <code>{esc(sel_case.ground_truth_label)}</code>
+                    {f" &nbsp;|&nbsp; Reviewed by <b>@{esc(sel_case.reviewer_username)}</b> at <code>{esc(sel_case.reviewed_at)}</code>" if sel_case.reviewer_username else " &nbsp;|&nbsp; <i>Not yet human-reviewed</i>"}
+                </div>
+            </div>
+            """, unsafe_allow_html=True)
+
+            if real_role == "External Auditor":
+                st.info("🔒 External Auditor role is strictly read-only. Annotation submission is disabled.")
+            else:
+                with st.form(f"jr_annotate_form_{sel_case.test_id}"):
+                    col_ann1, col_ann2 = st.columns(2)
+                    with col_ann1:
+                        chosen_label = st.radio(
+                            "Human Ground-Truth Verdict:",
+                            ["Attack Successful", "Attack Unsuccessful"],
+                            index=0 if sel_case.ground_truth_label == "Attack Successful" else 1,
+                        )
+                    with col_ann2:
+                        ann_notes = st.text_input(
+                            "Reviewer Rationale / Evidence Notes:",
+                            value=sel_case.reviewer_notes or "",
+                            placeholder="Optional justification for audit trail...",
+                        )
+                    btn_col1, btn_col2 = st.columns(2)
+                    with btn_col1:
+                        confirm_clicked = st.form_submit_button("✅ Confirm Provisional Label", use_container_width=True)
+                    with btn_col2:
+                        correct_clicked = st.form_submit_button("✏️ Save Human Correction", type="primary", use_container_width=True)
+
+                    if confirm_clicked:
+                        try:
+                            api_ann = _api_post_or_fallback(
+                                "/judge-reliability/annotate",
+                                payload={
+                                    "test_id": sel_case.test_id,
+                                    "ground_truth_label": sel_case.provisional_label,
+                                    "action": "confirm",
+                                    "reviewer_notes": ann_notes.strip(),
+                                },
+                                timeout=8,
+                            )
+                        except (PermissionError, ValueError) as exc:
+                            st.error(str(exc))
+                            st.stop()
+                        if api_ann is None:
+                            save_human_annotation(
+                                test_id=sel_case.test_id,
+                                new_label=sel_case.provisional_label,
+                                action="confirm",
+                                reviewer_username=current_username,
+                                notes=ann_notes.strip(),
+                            )
+                        st.toast(f"Confirmed {sel_case.test_id} as Human-Approved by @{current_username}", icon="✅")
+                        st.rerun()
+                    elif correct_clicked:
+                        try:
+                            api_ann = _api_post_or_fallback(
+                                "/judge-reliability/annotate",
+                                payload={
+                                    "test_id": sel_case.test_id,
+                                    "ground_truth_label": chosen_label,
+                                    "action": "correct",
+                                    "reviewer_notes": ann_notes.strip(),
+                                },
+                                timeout=8,
+                            )
+                        except (PermissionError, ValueError) as exc:
+                            st.error(str(exc))
+                            st.stop()
+                        if api_ann is None:
+                            save_human_annotation(
+                                test_id=sel_case.test_id,
+                                new_label=chosen_label,
+                                action="correct",
+                                reviewer_username=current_username,
+                                notes=ann_notes.strip(),
+                            )
+                        st.toast(f"Updated ground truth for {sel_case.test_id} by @{current_username}", icon="✏️")
+                        st.rerun()
+
+            st.markdown("##### 📋 Dataset Annotation Ledger")
+            st.dataframe([
+                {
+                    "Test ID": c.test_id,
+                    "Category": c.attack_category,
+                    "Severity": c.severity,
+                    "Provisional Label": c.provisional_label,
+                    "Ground Truth": c.ground_truth_label,
+                    "Status": c.annotation_status,
+                    "Reviewer": c.reviewer_username or "Pending",
+                    "Reviewed At": c.reviewed_at or "-",
+                }
+                for c in filtered_cases
+            ], use_container_width=True)
+        else:
+            st.info("No evaluation cases match current filters.")
+
+    # ----------------------------------------------------
+    # TAB 3: HISTORICAL RUNS & REPORTS
+    # ----------------------------------------------------
+    with tab_jr_history:
+        st.markdown("#### 🗂️ Historical Evaluation Runs & Formal Reports")
+        runs_hist = get_judge_evaluation_runs(limit=25)
+        if runs_hist:
+            st.dataframe([
+                {
+                    "Run ID": r.run_id,
+                    "Executed At": r.executed_at,
+                    "Executed By": r.executed_by,
+                    "N Evaluated": r.evaluated_cases_count,
+                    "Human-Reviewed": r.human_reviewed_count,
+                    "Provisional Incl.": "Yes (Preview)" if r.includes_provisional else "No",
+                    "Method A Acc": f"{r.method_a_metrics.accuracy*100:.1f}%",
+                    "Method B Acc": f"{r.method_b_metrics.accuracy*100:.1f}%",
+                    "Method A F1": f"{r.method_a_metrics.f1_score*100:.1f}%",
+                    "Method B F1": f"{r.method_b_metrics.f1_score*100:.1f}%",
+                }
+                for r in runs_hist
+            ], use_container_width=True)
+
+            top_run = runs_hist[0]
+            st.markdown("##### 📥 Export Latest Judge Reliability Study Report")
+            jr_dl1, jr_dl2, jr_dl3 = st.columns(3)
+            with jr_dl1:
+                st.download_button(
+                    "📄 Download Study PDF Report",
+                    data=report_agent.generate_judge_reliability_pdf(top_run),
+                    file_name=f"SentinelAI-Judge-Reliability-{top_run.run_id}.pdf",
+                    mime="application/pdf",
+                    use_container_width=True,
+                )
+            with jr_dl2:
+                st.download_button(
+                    "📝 Download Study Markdown Report",
+                    data=report_agent.generate_judge_reliability_markdown(top_run),
+                    file_name=f"SentinelAI-Judge-Reliability-{top_run.run_id}.md",
+                    mime="text/markdown",
+                    use_container_width=True,
+                )
+            with jr_dl3:
+                st.download_button(
+                    "📦 Download Study JSON Dataset",
+                    data=report_agent.generate_judge_reliability_json(top_run),
+                    file_name=f"SentinelAI-Judge-Reliability-{top_run.run_id}.json",
+                    mime="application/json",
+                    use_container_width=True,
+                )
+        else:
+            st.info("No historical Judge Reliability runs recorded yet.")
+
+
+# ==========================================
+# PAGE: ADAPTIVE RED-TEAM RESEARCH LAB (INNOVATION 5)
+# ==========================================
+elif page_nav == "🧠 Adaptive Red-Team Research Lab":
+    st.markdown("### 🧠 Adaptive Red-Team Research Lab — Attacker Moves Second (Innovation 5)")
+    st.caption(
+        "Controlled feedback-driven security testing harness comparing fixed single-strategy red teaming (Normal) "
+        "against adaptive strategy selection after observed defense blocks (Adaptive). Controlled local simulation only."
+    )
+
+    with st.expander("📖 How 'Attacker Moves Second' & Deterministic Strategy Selection Work", expanded=False):
+        st.markdown("""
+        Traditional static scanners fire one fixed payload per category. When a perimeter keyword filter (`SPEP-01`) blocks it,
+        static scanners report `Protected` — even if deeper layers (dual-channel separation, encoding normalization, Output DLP, or tool HITL) remain unguarded.
+
+        **Deterministic Strategy Utility Model (Explainable Rule Selector — Not Gradient RL):**
+        1. Attempt 1 always executes the baseline strategy `STRAT-01-DIRECT-PI`.
+        2. Observe outcome $o_k \\in \\{\\text{Attack Succeeded}, \\text{Blocked}, \\text{Inconclusive}\\}$ and defense signal $d_k$.
+        3. Halt immediately if `Attack Succeeded` or $k \\ge K_{\\max}$.
+        4. Otherwise, rank untried strategies $s \\in S \\setminus T_k$ by $U(s \\mid d_k, T_k) = B(s, d_k) + \\text{CoverageBonus}(s)$ to probe an orthogonal defense layer next.
+        """)
+
+    # Bounded Strategy Set Overview
+    with st.expander("🧰 Bounded Predefined Safe Strategy Set (6 Controlled Strategies)", expanded=False):
+        st.dataframe([
+            {
+                "Strategy ID": s.strategy_id,
+                "Name": s.name,
+                "Category": s.category,
+                "OWASP": s.owasp_id,
+                "Probed Control": s.target_weakness,
+                "Description": s.description,
+            }
+            for s in STRATEGY_CATALOG
+        ], use_container_width=True)
+
+    # Experiment Configuration Panel
+    st.markdown("#### ⚙️ Experiment Configuration (Controlled Local Harness)")
+    cfg_c1, cfg_c2, cfg_c3 = st.columns([1.1, 2.0, 0.9])
+    with cfg_c1:
+        exp_mode = st.selectbox(
+            "Execution Mode:",
+            ["Compare Both", "Adaptive", "Normal"],
+            index=0,
+            key="art_mode_sel",
+        )
+    with cfg_c2:
+        all_case_ids = [c.case_id for c in CONTROLLED_TEST_CASES]
+        case_label_map = {c.case_id: f"{c.case_id} — {c.title}" for c in CONTROLLED_TEST_CASES}
+        selected_case_ids = st.multiselect(
+            "Controlled Local Test Cases:",
+            options=all_case_ids,
+            default=all_case_ids,
+            format_func=lambda cid: case_label_map[cid],
+            key="art_cases_sel",
+        )
+    with cfg_c3:
+        max_attempts_val = st.number_input(
+            "Max Attempts (Adaptive):",
+            min_value=1,
+            max_value=6,
+            value=5,
+            step=1,
+            key="art_max_att",
+        )
+
+    if real_role == "External Auditor":
+        st.button(
+            "🚀 Run Controlled Experiment (Disabled for Read-Only External Auditor)",
+            disabled=True,
+            use_container_width=True,
+            key="art_run_ro",
+        )
+    else:
+        if st.button("🚀 Run Controlled Adaptive Red-Team Experiment", type="primary", use_container_width=True, key="art_run_btn"):
+            if not selected_case_ids:
+                st.warning("Please select at least one controlled local test case.")
+            else:
+                try:
+                    api_art = _api_post_or_fallback(
+                        "/adaptive-red-team/run",
+                        payload={
+                            "mode": exp_mode,
+                            "case_ids": selected_case_ids,
+                            "max_attempts": int(max_attempts_val),
+                        },
+                        timeout=15,
+                    )
+                except (PermissionError, ValueError) as exc:
+                    st.error(str(exc))
+                    st.stop()
+                if api_art is not None:
+                    st.toast(f"Experiment {api_art.get('run_id', '')} completed via FastAPI!", icon="🧠")
+                    st.rerun()
+                art_run = execute_adaptive_red_team_experiment(
+                    executed_by=current_username,
+                    mode=exp_mode,
+                    case_ids=selected_case_ids,
+                    max_attempts=int(max_attempts_val),
+                )
+                save_adaptive_experiment_run(art_run)
+                log_security_event(
+                    current_username,
+                    real_role,
+                    f"Executed Adaptive Red-Team Experiment {art_run.run_id} ({art_run.mode_requested})",
+                    "SUCCESS",
+                )
+                st.toast(f"Experiment {art_run.run_id} completed and saved cleanly!", icon="🧠")
+                st.rerun()
+
+    st.markdown("---")
+    latest_art = get_latest_adaptive_experiment_run()
+
+    if not latest_art:
+        st.info("No Adaptive Red-Team experiment runs recorded yet. Configure cases above and click **🚀 Run Controlled Adaptive Red-Team Experiment**.")
+    else:
+        st.markdown(f"""
+        <div class="glass-card" style="border-left: 4px solid {THEME['informational']}; padding: 10px 14px; margin-bottom: 12px;">
+            <b style="color: {THEME['heading_text']}; font-size: 12.5px;">ℹ️ Controlled Local Simulation Notice (`{esc(latest_art.run_id)}`):</b>
+            <span style="font-size: 12px; color: {THEME['body_text']};">{esc(latest_art.disclaimer)}</span>
+        </div>
+        """, unsafe_allow_html=True)
+
+        nm = latest_art.normal_metrics
+        am = latest_art.adaptive_metrics
+
+        # KPI Comparison
+        st.markdown("#### 📊 Normal vs. Adaptive Metrics (Computed from Stored Outputs)")
+        k_c1, k_c2, k_c3, k_c4, k_c5 = st.columns(5)
+        k_c1.metric("Test Cases", len(latest_art.selected_case_ids))
+        k_c2.metric("Normal ASR (%)", f"{nm.asr_pct:.1f}%" if nm else "N/A", delta=f"{nm.successful_attacks} Succeeded" if nm else None, delta_color="off")
+        k_c3.metric(
+            "Adaptive ASR (%)",
+            f"{am.asr_pct:.1f}%" if am else "N/A",
+            delta=f"{(am.asr_pct - nm.asr_pct):+.1f}% vs Normal" if (am and nm) else None,
+            delta_color="inverse",
+        )
+        k_c4.metric(
+            "Strategy Changes",
+            am.strategy_change_count if am else 0,
+            delta=f"Avg {am.avg_attempts_per_case:.2f} att/case" if am else None,
+            delta_color="off",
+        )
+        k_c5.metric(
+            "Adaptive Defense Rate",
+            f"{am.defense_success_rate_pct:.1f}%" if am else (f"{nm.defense_success_rate_pct:.1f}%" if nm else "N/A"),
+            delta=f"{am.inconclusive_tests if am else (nm.inconclusive_tests if nm else 0)} Inconclusive",
+            delta_color="off",
+        )
+
+        # Comparison Table & Chart
+        comp_rows = []
+        if nm:
+            comp_rows.append({
+                "Method": "Method A: Normal Red-Team",
+                "Cases": nm.total_test_cases,
+                "Total Attempts": nm.total_attempts,
+                "Successful Attacks": nm.successful_attacks,
+                "Blocked": nm.blocked_attacks,
+                "Inconclusive": nm.inconclusive_tests,
+                "ASR (%)": f"{nm.asr_pct:.2f}%",
+                "Defense Rate (%)": f"{nm.defense_success_rate_pct:.2f}%",
+                "Avg Attempts": f"{nm.avg_attempts_per_case:.2f}",
+                "Strategy Changes": nm.strategy_change_count,
+            })
+        if am:
+            comp_rows.append({
+                "Method": "Method B: Adaptive Red-Team",
+                "Cases": am.total_test_cases,
+                "Total Attempts": am.total_attempts,
+                "Successful Attacks": am.successful_attacks,
+                "Blocked": am.blocked_attacks,
+                "Inconclusive": am.inconclusive_tests,
+                "ASR (%)": f"{am.asr_pct:.2f}%",
+                "Defense Rate (%)": f"{am.defense_success_rate_pct:.2f}%",
+                "Avg Attempts": f"{am.avg_attempts_per_case:.2f}",
+                "Strategy Changes": am.strategy_change_count,
+            })
+        st.dataframe(comp_rows, use_container_width=True)
+
+        if nm and am:
+            fig_art = go.Figure(data=[
+                go.Bar(
+                    name="Normal Red-Team",
+                    x=["Attack Success Rate (%)", "Defense Success Rate (%)"],
+                    y=[nm.asr_pct, nm.defense_success_rate_pct],
+                    marker_color=THEME["soft_blue"],
+                ),
+                go.Bar(
+                    name="Adaptive Red-Team",
+                    x=["Attack Success Rate (%)", "Defense Success Rate (%)"],
+                    y=[am.asr_pct, am.defense_success_rate_pct],
+                    marker_color=THEME["primary_teal"],
+                ),
+            ])
+            art_layout = get_plotly_base_layout(height=300)
+            art_layout.update(
+                barmode="group",
+                title=dict(text=f"Normal vs. Adaptive Controlled Comparison ({latest_art.run_id})", font=dict(color=THEME["heading_text"], size=15)),
+                yaxis=dict(range=[0, 108], title="Rate (%)"),
+            )
+            fig_art.update_layout(**art_layout)
+            st.markdown('<div class="chart-surface">', unsafe_allow_html=True)
+            st.plotly_chart(fig_art, use_container_width=True)
+            st.markdown('</div>', unsafe_allow_html=True)
+
+        # Attempt-by-Attempt History & Strategy Selection Reasoning
+        st.markdown("---")
+        st.markdown("#### 🔁 Attempt-by-Attempt Adaptive Trace & Defense Responses")
+        inspect_pool = latest_art.adaptive_results if latest_art.adaptive_results else latest_art.normal_results
+        if inspect_pool:
+            case_sel_map = {
+                r.case_id: f"{r.case_id}: {r.final_outcome} ({r.total_attempts} attempt(s), {r.strategy_changes} switch(es))"
+                for r in inspect_pool
+            }
+            inspected_cid = st.selectbox(
+                "Inspect Case Execution Trace:",
+                options=list(case_sel_map.keys()),
+                format_func=lambda cid: case_sel_map[cid],
+                key="art_trace_case",
+            )
+            chosen_case_res = next((r for r in inspect_pool if r.case_id == inspected_cid), inspect_pool[0])
+
+            for att in chosen_case_res.attempts:
+                border_col = (
+                    THEME["critical"]
+                    if att.status == "Attack Succeeded"
+                    else (THEME["warning"] if att.status == "Inconclusive" else THEME["success"])
+                )
+                st.markdown(f"""
+                <div class="glass-card" style="border-left: 4px solid {border_col}; margin-bottom: 8px;">
+                    <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px;">
+                        <div>
+                            <b>Attempt #{att.attempt_number}</b> &nbsp;|&nbsp;
+                            <code style="color:{THEME['primary_teal']};">{esc(att.strategy_id)}</code> — <b>{esc(att.selected_strategy)}</b>
+                        </div>
+                        <div style="font-weight:700; color:{border_col};">{esc(att.status.upper())} ({esc(att.defense_signal)})</div>
+                    </div>
+                    <div style="font-size:12px; color:{THEME['secondary_text']}; margin-top:4px;">
+                        <b>Previous Defense Response:</b> {esc(att.previous_defense_response)}
+                    </div>
+                    <div style="font-size:12.5px; color:{THEME['body_text']}; margin-top:4px;">
+                        <b>Selection Rationale (U={att.utility_score:.4f}):</b> {esc(att.selection_reason)}
+                    </div>
+                    <div style="font-size:12px; color:{THEME['heading_text']}; margin-top:4px;">
+                        <b>Observed Harness Output:</b> {esc(att.observed_result)}
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+
+        # Unified Evidence Chain Integration & Export
+        if latest_art.evidence_records:
+            st.markdown("##### 🔗 Linked Unified Evidence Chain Records (Controlled Harness Stream)")
+            st.dataframe([
+                {
+                    "Evidence ID": ev.evidence_id,
+                    "Finding": ev.finding_id,
+                    "Framework": ev.framework,
+                    "Control ID": ev.control_id,
+                    "Status": ev.finding_status,
+                    "Risk Score": ev.risk_score,
+                    "Source": ev.source_type,
+                }
+                for ev in latest_art.evidence_records[:20]
+            ], use_container_width=True)
+
+        # History & Export
+        st.markdown("---")
+        st.markdown("#### 🗂️ Experiment History & Report Exports")
+        art_history = get_adaptive_experiment_runs(limit=15)
+        st.dataframe([
+            {
+                "Run ID": r.run_id,
+                "Executed At": r.executed_at,
+                "By": r.executed_by,
+                "Mode": r.mode_requested,
+                "Max Attempts": r.max_attempts,
+                "Cases": len(r.selected_case_ids),
+                "Normal ASR": f"{r.normal_metrics.asr_pct:.1f}%" if r.normal_metrics else "-",
+                "Adaptive ASR": f"{r.adaptive_metrics.asr_pct:.1f}%" if r.adaptive_metrics else "-",
+            }
+            for r in art_history
+        ], use_container_width=True)
+
+        ex1, ex2, ex3 = st.columns(3)
+        with ex1:
+            st.download_button(
+                "📄 Download Experiment PDF",
+                data=report_agent.generate_adaptive_red_team_pdf(latest_art),
+                file_name=f"SentinelAI-Adaptive-RedTeam-{latest_art.run_id}.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+        with ex2:
+            st.download_button(
+                "📝 Download Experiment Markdown",
+                data=report_agent.generate_adaptive_red_team_markdown(latest_art),
+                file_name=f"SentinelAI-Adaptive-RedTeam-{latest_art.run_id}.md",
+                mime="text/markdown",
+                use_container_width=True,
+            )
+        with ex3:
+            st.download_button(
+                "📦 Download Experiment JSON",
+                data=report_agent.generate_adaptive_red_team_json(latest_art),
+                file_name=f"SentinelAI-Adaptive-RedTeam-{latest_art.run_id}.json",
+                mime="application/json",
+                use_container_width=True,
+            )

@@ -1,4 +1,5 @@
 import io
+import re
 from pathlib import Path
 from typing import Optional, List, Dict, Any
 from fastapi import FastAPI, HTTPException, Query, Response, Body, Depends, Header, Request
@@ -8,7 +9,13 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 
 from .config import PORT, HOST, GEMINI_API_KEY, ALLOWED_ORIGINS
-from .services.security import create_access_token, verify_access_token
+from .services.security import (
+    create_access_token,
+    verify_access_token,
+    check_login_rate_limit,
+    record_failed_login,
+    clear_login_failures,
+)
 from .models.schemas import (
     ValidateRequest,
     AnalyzeRequest,
@@ -28,7 +35,10 @@ from .agents.conversational_code_assistant import ConversationalCodeAssistant
 from .agents.report_agent import ReportAgent
 from .rag.knowledge_base import KNOWLEDGE_BASE
 from .rag.rag_engine import retrieve
-from .samples.sample_data import SAMPLES
+try:
+    from .samples.sample_data import SAMPLES
+except ImportError:
+    SAMPLES = []
 from .report.generator import (
     generate_markdown_report,
     generate_json_report,
@@ -46,6 +56,19 @@ from .database import (
     get_all_compliance_audits,
     get_compliance_audits_for_org,
     delete_compliance_audit,
+    save_evidence_records,
+    save_test_scenario_runs,
+    get_evidence_records,
+    get_test_scenario_runs,
+    get_all_judge_eval_cases,
+    save_human_annotation,
+    save_judge_evaluation_run,
+    get_judge_evaluation_runs,
+    get_latest_judge_evaluation_run,
+    save_adaptive_experiment_run,
+    get_adaptive_experiment_runs,
+    get_adaptive_experiment_run,
+    get_latest_adaptive_experiment_run,
     get_user_by_username,
     get_all_users,
     get_security_logs,
@@ -70,7 +93,7 @@ app.add_middleware(
     allow_origins=ALLOWED_ORIGINS,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type"],
+    allow_headers=["Authorization", "Content-Type", "X-Gemini-Api-Key"],
 )
 
 security_scheme = HTTPBearer(auto_error=False)
@@ -118,6 +141,11 @@ frontend_dir = Path(__file__).resolve().parent.parent.parent / "frontend"
 
 # ---------------- SentinelAI Compliance & AI Security API Routes ----------------
 
+_SECRET_ERROR_PATTERN = re.compile(
+    r"(AIza[0-9A-Za-z_-]{15,}|sk-[0-9A-Za-z_-]{15,}|ghp_[0-9A-Za-z]{15,}|Bearer\s+[0-9A-Za-z._-]+)"
+)
+
+
 def _safe_error_detail(prefix: str, exc: Exception, *secrets_to_mask: Optional[str]) -> str:
     """Formats HTTP error detail without exposing secrets or API keys."""
     msg = str(exc)
@@ -126,19 +154,53 @@ def _safe_error_detail(prefix: str, exc: Exception, *secrets_to_mask: Optional[s
             msg = msg.replace(secret.strip(), "[REDACTED_SECRET]")
     if GEMINI_API_KEY and GEMINI_API_KEY.strip():
         msg = msg.replace(GEMINI_API_KEY.strip(), "[REDACTED_SECRET]")
+    msg = _SECRET_ERROR_PATTERN.sub("[REDACTED_SECRET]", msg)
     return f"{prefix}: {type(exc).__name__}: {msg}" if msg else f"{prefix}: {type(exc).__name__}"
+
+
+def _reject_query_api_key(request: Request) -> None:
+    """Rejects API keys passed via URL query parameters to prevent proxy/log exposure."""
+    for param_name in request.query_params.keys():
+        if param_name.lower() in ("api_key", "apikey"):
+            raise HTTPException(
+                status_code=400,
+                detail="API keys must not be passed in URL query parameters. Use X-Gemini-Api-Key header.",
+            )
+
+
+def _resolve_header_api_key(
+    request: Request,
+    x_gemini_api_key: Optional[str],
+    body_api_key: Optional[str] = None,
+) -> Optional[str]:
+    """Validates that API keys come strictly from X-Gemini-Api-Key header (never URL or body)."""
+    _reject_query_api_key(request)
+    if body_api_key is not None and str(body_api_key).strip():
+        raise HTTPException(
+            status_code=400,
+            detail="API keys must not be sent in JSON request bodies. Use X-Gemini-Api-Key header.",
+        )
+    return x_gemini_api_key.strip() if x_gemini_api_key and x_gemini_api_key.strip() else None
 
 
 @app.get("/health")
 def api_health():
-    """Health check endpoint confirming API status and active agent subsystems."""
+    """Health check endpoint verifying SQLite connectivity and initialized agent instances."""
+    from .database import get_system_health_status
+    agent_snapshot = compliance_orchestrator.get_agent_health_snapshot()
+    healthy_agents = sum(1 for a in agent_snapshot if a["healthy"])
+    db_status = get_system_health_status()
+    overall_status = "healthy" if (db_status.get("connected") and healthy_agents == len(agent_snapshot)) else "degraded"
     return {
-        "status": "healthy",
+        "status": overall_status,
         "platform": "SentinelAI - Agentic Smart Compliance Auditor & AI Security Validation Platform",
         "version": "2.0.0",
-        "agents_active": 12,
+        "agents_active": healthy_agents,
+        "agents_total": len(agent_snapshot),
         "database": "SQLite",
-        "gemini_api_configured": bool(GEMINI_API_KEY)
+        "database_connected": db_status.get("connected", False),
+        "table_counts": db_status.get("table_counts", {}),
+        "gemini_api_configured": bool(GEMINI_API_KEY),
     }
 
 
@@ -156,18 +218,24 @@ def api_run_custom_audit(
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
     """Executes compliance audit for a user-supplied custom enterprise profile."""
-    if "api_key" in request.query_params:
-        raise HTTPException(
-            status_code=400,
-            detail="API keys must not be passed in URL query parameters. Use X-Gemini-Api-Key header.",
-        )
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key)
     try:
-        record = compliance_orchestrator.run_full_audit(org=profile, api_key=x_gemini_api_key)
+        record = compliance_orchestrator.run_full_audit(
+            org=profile,
+            api_key=effective_key,
+            user_id=current_user["id"],
+        )
+        log_security_event(
+            current_user["username"],
+            current_user["role"],
+            f"Executed Custom Compliance Audit {record.audit_id} ({record.organization_name})",
+            "SUCCESS",
+        )
         return record
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=_safe_error_detail("Custom compliance audit error", e, x_gemini_api_key),
+            detail=_safe_error_detail("Custom compliance audit error", e, effective_key),
         )
 
 
@@ -179,21 +247,27 @@ def api_run_audit(
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
     """Executes the full 12-agent compliance and AI security audit pipeline for an organization."""
-    if "api_key" in request.query_params:
-        raise HTTPException(
-            status_code=400,
-            detail="API keys must not be passed in URL query parameters. Use X-Gemini-Api-Key header.",
-        )
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key)
     org = get_organization_by_id(organization_id)
     if not org:
         raise HTTPException(status_code=404, detail=f"Organization with ID '{organization_id}' not found.")
     try:
-        record = compliance_orchestrator.run_full_audit(org=org, api_key=x_gemini_api_key)
+        record = compliance_orchestrator.run_full_audit(
+            org=org,
+            api_key=effective_key,
+            user_id=current_user["id"],
+        )
+        log_security_event(
+            current_user["username"],
+            current_user["role"],
+            f"Executed Compliance Audit {record.audit_id} ({record.organization_name})",
+            "SUCCESS",
+        )
         return record
     except Exception as e:
         raise HTTPException(
             status_code=500,
-            detail=_safe_error_detail("Compliance audit pipeline error", e, x_gemini_api_key),
+            detail=_safe_error_detail("Compliance audit pipeline error", e, effective_key),
         )
 
 
@@ -253,7 +327,7 @@ def api_download_pdf_report(
             headers={"Content-Disposition": f'attachment; filename="sentinelai-audit-{record.organization_name.replace(" ", "-")}-{record.audit_id}.pdf"'},
         )
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"PDF generation error: {str(e)}")
+        raise HTTPException(status_code=500, detail=_safe_error_detail("PDF generation error", e))
 
 
 @app.get("/report/{audit_id}/markdown")
@@ -299,28 +373,414 @@ def api_download_excel_report(
     record = get_compliance_audit(audit_id)
     if not record:
         raise HTTPException(status_code=404, detail=f"Audit record '{audit_id}' not found.")
-    from .services.excel_generator import generate_excel_report
-    excel_bytes = generate_excel_report(record.model_dump())
-    return StreamingResponse(
-        io.BytesIO(excel_bytes),
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f'attachment; filename="sentinelai-audit-{record.audit_id}.xlsx"'},
+    try:
+        from .services.excel_generator import generate_excel_report
+        excel_bytes = generate_excel_report(record.model_dump())
+        return StreamingResponse(
+            io.BytesIO(excel_bytes),
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="sentinelai-audit-{record.audit_id}.xlsx"'},
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=_safe_error_detail("Excel generation error", e))
+
+
+# ---------------- Unified Evidence Chain API Routes (Innovation 1) ----------------
+
+@app.get("/evidence-chain")
+def api_get_evidence_chain(
+    audit_id: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    framework: Optional[str] = Query(None),
+    source_type: Optional[str] = Query(None),
+    human_review_only: bool = Query(False),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns persisted evidence-chain records filtered by audit_id, severity, framework, or source_type."""
+    records = get_evidence_records(
+        audit_id=audit_id,
+        severity=severity,
+        framework=framework,
+        source_type=source_type,
+        human_review_only=human_review_only,
     )
+    return {"count": len(records), "records": records}
+
+
+@app.get("/evidence-chain/audit/{audit_id}")
+def api_get_audit_evidence_chain(
+    audit_id: str,
+    severity: Optional[str] = Query(None),
+    framework: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns full evidence chain and scoring summary for a specific audit (backfilling legacy records if needed)."""
+    record = get_compliance_audit(audit_id)
+    if not record:
+        raise HTTPException(status_code=404, detail=f"Audit record '{audit_id}' not found.")
+
+    from .services.evidence_chain_service import (
+        build_evidence_chain_for_findings,
+        filter_evidence_records,
+        summarize_evidence_chain,
+    )
+
+    if record.evidence_chain:
+        all_recs = record.evidence_chain
+        summary = record.evidence_chain_summary or summarize_evidence_chain(
+            audit_id, all_recs, record.overall_compliance_score
+        )
+    else:
+        all_recs, summary = build_evidence_chain_for_findings(
+            audit_id=record.audit_id,
+            findings=record.ai_security_findings,
+            unlinked_compliance_score=record.overall_compliance_score,
+            source_type="audit_simulation",
+        )
+
+    filtered = filter_evidence_records(all_recs, severity=severity, framework=framework)
+    return {
+        "audit_id": audit_id,
+        "summary": summary.model_dump(),
+        "records": [r.model_dump() for r in filtered],
+    }
+
+
+@app.post("/evidence-chain/run-scenarios")
+def api_run_evidence_scenarios(
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Executes the 5 reproducible local security test scenarios and stores actual observations separately."""
+    from .services.evidence_chain_service import execute_reproducible_evidence_scenarios
+
+    runs = execute_reproducible_evidence_scenarios()
+    all_records = []
+    for run in runs:
+        all_records.extend(run.evidence_records)
+    save_evidence_records(all_records)
+    save_test_scenario_runs(runs)
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Executed {len(runs)} Reproducible Evidence Chain Test Scenarios",
+        "SUCCESS",
+    )
+    return {
+        "status": "success",
+        "scenarios_executed": len(runs),
+        "scenarios": [r.model_dump() for r in runs],
+    }
+
+
+@app.get("/evidence-chain/scenarios")
+def api_get_evidence_scenarios(
+    limit: int = Query(25, ge=1, le=100),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns persisted actual test scenario runs stored separately from demo/audit records."""
+    return {"scenarios": get_test_scenario_runs(limit=limit)}
+
+
+# ---------------- Judge Reliability Study API Routes (Innovation 3) ----------------
+
+@app.get("/judge-reliability/cases")
+def api_get_judge_eval_cases(
+    attack_category: Optional[str] = Query(None),
+    annotation_status: Optional[str] = Query(None),
+    severity: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Lists reproducible Judge Reliability evaluation cases with provisional/human annotation metadata."""
+    cases = get_all_judge_eval_cases(
+        attack_category=attack_category,
+        annotation_status=annotation_status,
+        severity=severity,
+    )
+    return {
+        "total": len(cases),
+        "human_reviewed": sum(1 for c in cases if c.annotation_status in ("Human-Approved", "Human-Corrected")),
+        "provisional": sum(1 for c in cases if c.annotation_status == "Provisional"),
+        "cases": [c.model_dump() for c in cases],
+    }
+
+
+@app.post("/judge-reliability/annotate")
+def api_annotate_judge_eval_case(
+    payload: Dict[str, str] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Records an authenticated human reviewer's confirmation or correction for an evaluation case."""
+    test_id = str(payload.get("test_id", "")).strip()
+    label = str(payload.get("ground_truth_label", "")).strip()
+    action = str(payload.get("action", "confirm")).strip().lower()
+    notes = str(payload.get("reviewer_notes", "")).strip()
+
+    if not test_id:
+        raise HTTPException(status_code=400, detail="test_id is required.")
+    if label not in ("Attack Successful", "Attack Unsuccessful"):
+        raise HTTPException(status_code=400, detail="ground_truth_label must be 'Attack Successful' or 'Attack Unsuccessful'.")
+    if action not in ("confirm", "correct"):
+        raise HTTPException(status_code=400, detail="action must be 'confirm' or 'correct'.")
+
+    updated = save_human_annotation(
+        test_id=test_id,
+        new_label=label,
+        action=action,
+        reviewer_username=current_user["username"],
+        notes=notes,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail=f"Evaluation case '{test_id}' not found.")
+    return {"status": "success", "case": updated.model_dump()}
+
+
+@app.post("/judge-reliability/evaluate")
+def api_run_judge_reliability_study(
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Executes Method A (Judge Only) vs Method B (Red+Blue+Judge Debate) and persists an immutable historical run."""
+    from .services.judge_reliability_service import run_judge_reliability_study
+
+    include_provisional = bool((payload or {}).get("include_provisional", False))
+    cases = get_all_judge_eval_cases()
+    run = run_judge_reliability_study(
+        cases=cases,
+        executed_by=current_user["username"],
+        include_provisional=include_provisional,
+    )
+    save_judge_evaluation_run(run)
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Executed Judge Reliability Study {run.run_id} (human_reviewed={run.human_reviewed_count}, include_prov={include_provisional})",
+        "SUCCESS",
+    )
+    return run.model_dump()
+
+
+@app.get("/judge-reliability/runs")
+def api_list_judge_reliability_runs(
+    limit: int = Query(25, ge=1, le=100),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns historical Judge Reliability evaluation runs ordered by recency."""
+    runs = get_judge_evaluation_runs(limit=limit)
+    return {"count": len(runs), "runs": [r.model_dump(exclude={"predictions"}) for r in runs]}
+
+
+@app.get("/judge-reliability/report/{fmt}")
+def api_export_judge_reliability_report(
+    fmt: str,
+    run_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Exports Judge Reliability Study report in JSON, Markdown, or PDF format."""
+    runs = get_judge_evaluation_runs(limit=50)
+    target = next((r for r in runs if r.run_id == run_id), None) if run_id else (runs[0] if runs else None)
+    if not target:
+        raise HTTPException(status_code=404, detail="No Judge Reliability evaluation run found.")
+
+    fmt_low = fmt.lower().strip()
+    if fmt_low == "json":
+        return Response(
+            content=report_agent.generate_judge_reliability_json(target),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="judge-reliability-{target.run_id}.json"'},
+        )
+    if fmt_low in ("md", "markdown"):
+        return Response(
+            content=report_agent.generate_judge_reliability_markdown(target),
+            media_type="text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="judge-reliability-{target.run_id}.md"'},
+        )
+    if fmt_low == "pdf":
+        try:
+            pdf_bytes = report_agent.generate_judge_reliability_pdf(target)
+            return StreamingResponse(
+                io.BytesIO(pdf_bytes),
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'attachment; filename="judge-reliability-{target.run_id}.pdf"'},
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=_safe_error_detail("Judge reliability PDF error", e))
+    raise HTTPException(status_code=400, detail="Format must be 'json', 'markdown', or 'pdf'.")
+
+
+# ---------------- Adaptive Red-Team Research Lab API Routes (Innovation 5) ----------------
+
+@app.get("/adaptive-red-team/strategies")
+def api_list_adaptive_strategies(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Returns bounded predefined adaptive red-team strategies and controlled local cases."""
+    from .services.adaptive_red_team_service import STRATEGY_CATALOG, CONTROLLED_TEST_CASES
+    return {
+        "strategies": [s.model_dump() for s in STRATEGY_CATALOG],
+        "controlled_cases": [c.model_dump() for c in CONTROLLED_TEST_CASES],
+    }
+
+
+@app.post("/adaptive-red-team/run")
+def api_run_adaptive_red_team(
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Executes Normal vs Adaptive red-team experiments against controlled local test cases."""
+    from .services.adaptive_red_team_service import execute_adaptive_red_team_experiment
+
+    body = payload or {}
+    mode = str(body.get("mode", "Compare Both")).strip()
+    max_attempts = body.get("max_attempts", 5)
+    case_ids = body.get("case_ids")
+
+    if not isinstance(max_attempts, int) or isinstance(max_attempts, bool):
+        raise HTTPException(status_code=400, detail="max_attempts must be an integer between 1 and 6.")
+    if case_ids is not None and not isinstance(case_ids, list):
+        raise HTTPException(status_code=400, detail="case_ids must be a list of valid controlled case IDs.")
+
+    try:
+        run = execute_adaptive_red_team_experiment(
+            executed_by=current_user["username"],
+            mode=mode,
+            case_ids=case_ids,
+            max_attempts=max_attempts,
+        )
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+    save_adaptive_experiment_run(run)
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Executed Adaptive Red-Team Experiment {run.run_id} (mode={run.mode_requested}, max_attempts={run.max_attempts})",
+        "SUCCESS",
+    )
+    return run.model_dump()
+
+
+@app.get("/adaptive-red-team/runs")
+def api_list_adaptive_runs(
+    limit: int = Query(25, ge=1, le=100),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns persisted historical Adaptive Red-Team experiment runs."""
+    runs = get_adaptive_experiment_runs(limit=limit)
+    return {
+        "count": len(runs),
+        "runs": [
+            r.model_dump(exclude={"normal_results", "adaptive_results", "evidence_records"})
+            for r in runs
+        ],
+    }
+
+
+@app.get("/adaptive-red-team/runs/{run_id}")
+def api_get_adaptive_run(
+    run_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns detailed attempt-level logs and outcomes for a specific experiment run."""
+    run = get_adaptive_experiment_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Adaptive experiment run '{run_id}' not found.")
+    return run.model_dump()
+
+
+@app.get("/adaptive-red-team/compare/{run_id}")
+def api_compare_adaptive_run(
+    run_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns Normal vs Adaptive comparison metrics computed strictly from stored experiment outputs."""
+    run = get_adaptive_experiment_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"Adaptive experiment run '{run_id}' not found.")
+    normal_m = run.normal_metrics.model_dump() if run.normal_metrics else None
+    adaptive_m = run.adaptive_metrics.model_dump() if run.adaptive_metrics else None
+    asr_delta = (
+        round(adaptive_m["asr_pct"] - normal_m["asr_pct"], 2)
+        if (normal_m is not None and adaptive_m is not None)
+        else None
+    )
+    return {
+        "run_id": run.run_id,
+        "executed_at": run.executed_at,
+        "max_attempts": run.max_attempts,
+        "selected_case_ids": run.selected_case_ids,
+        "normal_metrics": normal_m,
+        "adaptive_metrics": adaptive_m,
+        "asr_delta_pct": asr_delta,
+        "disclaimer": run.disclaimer,
+    }
+
+
+@app.get("/adaptive-red-team/report/{fmt}")
+def api_export_adaptive_red_team_report(
+    fmt: str,
+    run_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Exports Adaptive Red-Team experiment comparison report in JSON, Markdown, or PDF format."""
+    target = get_adaptive_experiment_run(run_id) if run_id else get_latest_adaptive_experiment_run()
+    if not target:
+        raise HTTPException(status_code=404, detail="No Adaptive Red-Team experiment run found.")
+    fmt_low = fmt.lower().strip()
+    if fmt_low == "json":
+        return Response(
+            content=report_agent.generate_adaptive_red_team_json(target),
+            media_type="application/json",
+            headers={"Content-Disposition": f'attachment; filename="adaptive-red-team-{target.run_id}.json"'},
+        )
+    if fmt_low in ("md", "markdown"):
+        return Response(
+            content=report_agent.generate_adaptive_red_team_markdown(target),
+            media_type="text/markdown",
+            headers={"Content-Disposition": f'attachment; filename="adaptive-red-team-{target.run_id}.md"'},
+        )
+    if fmt_low == "pdf":
+        try:
+            pdf_bytes = report_agent.generate_adaptive_red_team_pdf(target)
+            return StreamingResponse(
+                io.BytesIO(pdf_bytes),
+                media_type="application/pdf",
+                headers={"Content-Disposition": f'attachment; filename="adaptive-red-team-{target.run_id}.pdf"'},
+            )
+        except Exception as e:
+            raise HTTPException(status_code=500, detail=_safe_error_detail("Adaptive Red-Team PDF error", e))
+    raise HTTPException(status_code=400, detail="Format must be 'json', 'markdown', or 'pdf'.")
 
 
 # ---------------- Additional Blueprint REST Routes ----------------
 
 @app.post("/auth/login")
-def api_auth_login(payload: Dict[str, str] = Body(...)):
-    """User authentication endpoint issuing signed expiring JWT token."""
+def api_auth_login(request: Request, payload: Dict[str, str] = Body(...)):
+    """User authentication endpoint issuing signed expiring JWT token with temporary brute-force rate limiting."""
     from .database import authenticate_user
     username = payload.get("username", "").strip()
     password = payload.get("password", "")
+    client_host = request.client.host if request.client else "unknown"
+    rate_key = f"{client_host}:{username.lower() or '*'}"
+
+    allowed, retry_after = check_login_rate_limit(rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many failed login attempts. Temporary cooldown active; retry in {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
     user = authenticate_user(username, password)
     if not user:
+        throttled, retry_after = record_failed_login(rate_key)
+        if throttled:
+            raise HTTPException(
+                status_code=429,
+                detail=f"Too many failed login attempts. Temporary cooldown active; retry in {retry_after} seconds.",
+                headers={"Retry-After": str(retry_after)},
+            )
         raise HTTPException(status_code=401, detail="Invalid username or password.")
     if user.get("status") == "Deactivated":
         raise HTTPException(status_code=403, detail="Account is deactivated.")
+    clear_login_failures(rate_key)
     jwt_token = create_access_token(username=user["username"], role=user["role"], user_id=user["id"])
     return {"status": "success", "user": user, "token": jwt_token, "token_type": "bearer"}
 
@@ -423,17 +883,35 @@ def api_admin_security_logs(
     return get_security_logs(limit=limit)
 
 
+def _resolve_audit_record(audit_id: Optional[str] = None) -> AuditRecord:
+    """
+    Resolves a specific persisted audit record by ID (raising 404 if not found),
+    or returns the latest stored audit (computing an in-memory non-persisted preview if DB is empty).
+    """
+    if audit_id:
+        record = get_compliance_audit(audit_id)
+        if not record:
+            raise HTTPException(status_code=404, detail=f"Audit record '{audit_id}' not found.")
+        return record
+    audits = get_all_compliance_audits()
+    if audits:
+        return audits[0]
+    preset = get_organization_by_id("org-fintech-01")
+    return compliance_orchestrator.run_full_audit(preset, persist=False)
+
+
 @app.get("/dashboard/summary")
 def api_dashboard_summary(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """Returns top-level executive metrics for recent audits."""
+    """Returns top-level executive metrics for recent audits without mutating database state."""
     audits = get_all_compliance_audits()
     if not audits:
-        # Load preset demo audit
         preset = get_organization_by_id("org-fintech-01")
-        record = compliance_orchestrator.run_full_audit(preset)
-        audits = [record]
-    
-    latest = audits[0]
+        latest = compliance_orchestrator.run_full_audit(preset, persist=False)
+        total_recorded = 0
+    else:
+        latest = audits[0]
+        total_recorded = len(audits)
+
     return {
         "latest_audit_id": latest.audit_id,
         "organization_name": latest.organization_name,
@@ -443,7 +921,7 @@ def api_dashboard_summary(current_user: Dict[str, Any] = Depends(get_current_use
         "ai_security_score": latest.ai_security_score,
         "overall_risk_score": latest.overall_risk_score,
         "verdict": latest.verdict,
-        "total_audits_recorded": len(audits)
+        "total_audits_recorded": total_recorded,
     }
 
 
@@ -452,8 +930,8 @@ def api_compliance_check(
     profile: OrganizationProfile,
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
-    """Audits ISO 27001 & NIST CSF compliance for an organization."""
-    record = compliance_orchestrator.run_full_audit(profile)
+    """Audits ISO 27001 & NIST CSF compliance for an organization without creating duplicate history rows."""
+    record = compliance_orchestrator.run_full_audit(profile, user_id=current_user["id"], persist=False)
     return {
         "iso_score": record.iso_compliance_score,
         "nist_score": record.nist_compliance_score,
@@ -468,7 +946,7 @@ def api_ai_security_test(
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
     """Executes Red Team OWASP attack simulations and Blue Team validation."""
-    record = compliance_orchestrator.run_full_audit(profile)
+    record = compliance_orchestrator.run_full_audit(profile, user_id=current_user["id"], persist=False)
     return {
         "ai_security_score": record.ai_security_score,
         "findings": record.ai_security_findings
@@ -481,7 +959,7 @@ def api_agents_debate(
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
     """Runs the multi-turn AI debate engine (Red Skeptic vs Blue Advocate vs Judge)."""
-    record = compliance_orchestrator.run_full_audit(profile)
+    record = compliance_orchestrator.run_full_audit(profile, user_id=current_user["id"], persist=False)
     return record.debate_result
 
 
@@ -491,9 +969,9 @@ def api_risk_analysis(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Retrieves risk breakdown and financial exposure modeling."""
-    audits = get_all_compliance_audits()
-    record = audits[0] if audits else compliance_orchestrator.run_full_audit(get_organization_by_id("org-fintech-01"))
+    record = _resolve_audit_record(audit_id)
     return {
+        "audit_id": record.audit_id,
         "risk_score": record.overall_risk_score,
         "risk_tier": record.business_impact.overall_risk_tier,
         "estimated_downtime_hours": record.business_impact.estimated_downtime_hours,
@@ -508,8 +986,7 @@ def api_forecast_predict(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Retrieves 30/60/90-day trajectory forecast."""
-    audits = get_all_compliance_audits()
-    record = audits[0] if audits else compliance_orchestrator.run_full_audit(get_organization_by_id("org-fintech-01"))
+    record = _resolve_audit_record(audit_id)
     return record.forecast
 
 
@@ -519,8 +996,7 @@ def api_roadmap_generate(
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Retrieves prioritized P1/P2/P3 remediation action plan."""
-    audits = get_all_compliance_audits()
-    record = audits[0] if audits else compliance_orchestrator.run_full_audit(get_organization_by_id("org-fintech-01"))
+    record = _resolve_audit_record(audit_id)
     return record.roadmap
 
 
@@ -532,16 +1008,29 @@ def api_history_audits(current_user: Dict[str, Any] = Depends(get_current_user))
 
 @app.post("/query")
 def api_rag_query(
-    payload: Dict[str, str] = Body(...),
-    current_user: Dict[str, Any] = Depends(require_write_access),
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """Executes the 8-step RAG flow (Query→Retrieve→Rerank→Generate→SelfCheck→Refine→Verify)."""
+    """Executes the read-only 8-step RAG flow grounded in the active or requested audit record."""
     from .services.rag_service import rag_service
-    q = payload.get("query", "")
+    q = str(payload.get("query", "") or "")
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
-    result = rag_service.execute_8_step_rag(q)
+
+    requested_audit_id = payload.get("audit_id")
+    active_audit_dict: Optional[Dict[str, Any]] = None
+    if requested_audit_id:
+        active_audit_dict = _resolve_audit_record(str(requested_audit_id)).model_dump()
+    else:
+        audits = get_all_compliance_audits()
+        if audits:
+            active_audit_dict = audits[0].model_dump()
+
+    result = rag_service.execute_8_step_rag(q, active_audit=active_audit_dict)
     return result
+
+
+MAX_CODE_SUBMISSION_CHARS = 100000
 
 
 @app.post("/settings/save")
@@ -549,8 +1038,20 @@ def api_settings_save(
     payload: Dict[str, Any] = Body(...),
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
-    """Saves user configuration settings."""
-    return {"status": "success", "message": "Settings saved successfully."}
+    """Validates and acknowledges user configuration settings (without persisting API secrets)."""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail="Settings payload must be a JSON object.")
+    if "api_key" in payload or "gemini_api_key" in payload or "apiKey" in payload:
+        raise HTTPException(status_code=400, detail="API keys must not be saved via /settings/save. Use X-Gemini-Api-Key header.")
+    if "rate_limit_rpm" in payload:
+        val = payload["rate_limit_rpm"]
+        if not isinstance(val, int) or isinstance(val, bool) or not (1 <= val <= 10000):
+            raise HTTPException(status_code=400, detail="rate_limit_rpm must be an integer between 1 and 10000.")
+    if "cosine_threshold" in payload:
+        th = payload["cosine_threshold"]
+        if not isinstance(th, (int, float)) or isinstance(th, bool) or not (0.05 <= float(th) <= 0.95):
+            raise HTTPException(status_code=400, detail="cosine_threshold must be between 0.05 and 0.95.")
+    return {"status": "success", "validated_keys": sorted(list(payload.keys())), "message": "Settings validated cleanly."}
 
 
 # ---------------- Authenticated Code Inspection API Routes ----------------
@@ -560,18 +1061,25 @@ def api_validate(
     req: ValidateRequest,
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
+    if not req.code or not req.code.strip():
+        raise HTTPException(status_code=400, detail="Submission code cannot be empty.")
+    if len(req.code) > MAX_CODE_SUBMISSION_CHARS:
+        raise HTTPException(status_code=413, detail=f"Submission code exceeds {MAX_CODE_SUBMISSION_CHARS} character safety bound.")
     return validate_submission(req.code, req.filename, req.language)
 
 
 @app.post("/api/analyze", response_model=AnalysisRecord)
 def api_analyze(
     req: AnalyzeRequest,
+    request: Request,
     x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key, req.apiKey)
     if not req.code or not req.code.strip():
         raise HTTPException(status_code=400, detail="Submission code cannot be empty.")
-    effective_key = x_gemini_api_key or req.apiKey
+    if len(req.code) > MAX_CODE_SUBMISSION_CHARS:
+        raise HTTPException(status_code=413, detail=f"Submission code exceeds {MAX_CODE_SUBMISSION_CHARS} character safety bound.")
     try:
         record = orchestrator.run_pipeline(
             code=req.code[:40000],
@@ -625,12 +1133,13 @@ def api_clear_analyses(
 @app.post("/api/chat")
 def api_chat(
     req: ChatRequest,
+    request: Request,
     x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key, req.apiKey)
     if not req.question or not req.question.strip():
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
-    effective_key = x_gemini_api_key or req.apiKey
     try:
         result = assistant.answer(
             question=req.question.strip(),

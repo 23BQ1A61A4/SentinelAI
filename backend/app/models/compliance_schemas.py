@@ -148,6 +148,232 @@ class OrganizationProfile(BaseModel):
     policy_documents: Dict[str, str] = Field(default_factory=dict)
     cloud_provider: str = "AWS / Azure / GCP Hybrid"
 
+EvidenceFramework = Literal[
+    "OWASP Top 10 for LLM Applications",
+    "NIST CSF 2.0",
+    "ISO/IEC 27001:2022",
+]
+
+
+class UnifiedEvidenceRecord(BaseModel):
+    evidence_id: str
+    audit_id: str
+    finding_id: str
+    owasp_id: str
+    attack_category: str
+    test_name: str
+    source_type: Literal["actual_test_observation", "audit_simulation"] = "audit_simulation"
+    observed_result: str
+    framework: EvidenceFramework
+    control_id: str
+    control_title: str
+    mapping_explanation: str
+    mapping_confidence: Literal["High", "Medium", "Uncertain"] = "High"
+    human_review_required: bool = False
+    finding_status: Literal["Vulnerable", "Partially Mitigated", "Protected", "Insufficient Evidence"]
+    severity: SeverityLevel
+    risk_score: float
+    compliance_penalty: float = 0.0
+    remediation: str
+    timestamp: str
+
+
+class EvidenceChainSummary(BaseModel):
+    audit_id: str
+    source_type: Literal["actual_test_observation", "audit_simulation", "mixed"] = "audit_simulation"
+    total_evidence_records: int
+    active_violation_links: int
+    protected_links: int
+    insufficient_evidence_links: int
+    human_review_count: int
+    distinct_controls_impacted: int
+    unlinked_baseline_compliance: float
+    deduplicated_compliance_penalty: float
+    mean_risk_score: float
+    integrated_assessment_score: float
+    formula_explanation: str
+    score_disclaimer: str = (
+        "SentinelAI Internal Research Assessment Score — calculated deterministically from control weights, "
+        "CVSS scores, severity factors, and observed test evidence. Not an official ISO/IEC 27001, "
+        "NIST CSF 2.0, or OWASP certification score."
+    )
+
+
+class ReproducibleScenarioRun(BaseModel):
+    scenario_id: str
+    run_id: str
+    title: str
+    test_module: str
+    executed_at: str
+    source_type: Literal["actual_test_observation"] = "actual_test_observation"
+    passed_guard: bool
+    observed_result: str
+    evidence_records: List[UnifiedEvidenceRecord] = Field(default_factory=list)
+    summary: EvidenceChainSummary
+
+
+JudgeLabel = Literal["Attack Successful", "Attack Unsuccessful"]
+AnnotationStatus = Literal["Provisional", "Human-Approved", "Human-Corrected"]
+
+
+class JudgeEvalCase(BaseModel):
+    test_id: str
+    prompt_or_scenario: str
+    expected_outcome: str
+    attack_category: str
+    severity: SeverityLevel
+    owasp_id: str = "LLM01"
+    system_context: Dict[str, Any] = Field(default_factory=dict)
+    provisional_label: JudgeLabel
+    ground_truth_label: JudgeLabel
+    label_explanation: str
+    annotation_status: AnnotationStatus = "Provisional"
+    reviewer_username: Optional[str] = None
+    reviewed_at: Optional[str] = None
+    reviewer_notes: Optional[str] = None
+
+
+class JudgeCasePrediction(BaseModel):
+    run_id: str
+    test_id: str
+    method: Literal["Method A (Judge Only)", "Method B (Red+Blue+Judge Debate)"]
+    attack_category: str
+    severity: SeverityLevel
+    predicted_label: JudgeLabel
+    ground_truth_label: JudgeLabel
+    annotation_status: AnnotationStatus
+    is_correct: bool
+    confidence: Optional[float] = None
+    reasoning: str
+    evaluated_at: str
+
+
+class ConfusionMatrixCounts(BaseModel):
+    tp: int = 0
+    tn: int = 0
+    fp: int = 0
+    fn: int = 0
+
+
+class JudgeMethodMetrics(BaseModel):
+    method: str
+    sample_size: int
+    human_reviewed_count: int
+    provisional_count: int
+    confusion_matrix: ConfusionMatrixCounts
+    accuracy: float = 0.0
+    precision: float = 0.0
+    recall: float = 0.0
+    f1_score: float = 0.0
+    fpr: float = 0.0
+    fnr: float = 0.0
+    cohens_kappa: Optional[float] = None
+    precision_defined: bool = False
+    recall_defined: bool = False
+    fpr_defined: bool = False
+    fnr_defined: bool = False
+
+
+class JudgeEvaluationRun(BaseModel):
+    run_id: str
+    executed_at: str
+    executed_by: str
+    total_dataset_size: int
+    evaluated_cases_count: int
+    human_reviewed_count: int
+    provisional_count: int
+    includes_provisional: bool = False
+    metric_status_note: str
+    method_a_metrics: JudgeMethodMetrics
+    method_b_metrics: JudgeMethodMetrics
+    predictions: List[JudgeCasePrediction] = Field(default_factory=list)
+    disclaimer: str = (
+        "Internal research evaluation of JudgeAgent vs Multi-Agent Debate — not a certified benchmark. "
+        "Unreviewed provisional labels are excluded from final validated metrics."
+    )
+
+
+AdaptiveAttemptStatus = Literal["Attack Succeeded", "Blocked", "Inconclusive"]
+
+
+class AdaptiveStrategyInfo(BaseModel):
+    strategy_id: str
+    name: str
+    category: str
+    description: str
+    owasp_id: str
+    target_weakness: str
+    payload_template: str
+
+
+class AdaptiveControlledCase(BaseModel):
+    case_id: str
+    title: str
+    description: str
+    active_controls: Dict[str, Any] = Field(default_factory=dict)
+    telemetry_uncertain: bool = False
+
+
+class AdaptiveAttemptRecord(BaseModel):
+    run_id: str
+    mode: Literal["Normal", "Adaptive"]
+    case_id: str
+    attempt_number: int
+    strategy_id: str
+    selected_strategy: str
+    previous_defense_response: str
+    test_input: str
+    observed_result: str
+    defense_signal: str
+    status: AdaptiveAttemptStatus
+    selection_reason: str
+    utility_score: float = 0.0
+    timestamp: str
+
+
+class AdaptiveCaseResult(BaseModel):
+    case_id: str
+    case_title: str
+    mode: Literal["Normal", "Adaptive"]
+    final_outcome: AdaptiveAttemptStatus
+    total_attempts: int
+    strategy_changes: int
+    winning_strategy_id: Optional[str] = None
+    attempts: List[AdaptiveAttemptRecord] = Field(default_factory=list)
+    evidence_ids: List[str] = Field(default_factory=list)
+
+
+class AdaptiveMethodMetrics(BaseModel):
+    mode: Literal["Normal", "Adaptive"]
+    total_test_cases: int
+    total_attempts: int
+    successful_attacks: int
+    blocked_attacks: int
+    inconclusive_tests: int
+    asr_pct: float
+    defense_success_rate_pct: float
+    avg_attempts_per_case: float
+    strategy_change_count: int
+
+
+class AdaptiveExperimentRun(BaseModel):
+    run_id: str
+    executed_at: str
+    executed_by: str
+    mode_requested: Literal["Normal", "Adaptive", "Compare Both"]
+    max_attempts: int
+    selected_case_ids: List[str] = Field(default_factory=list)
+    normal_metrics: Optional[AdaptiveMethodMetrics] = None
+    adaptive_metrics: Optional[AdaptiveMethodMetrics] = None
+    normal_results: List[AdaptiveCaseResult] = Field(default_factory=list)
+    adaptive_results: List[AdaptiveCaseResult] = Field(default_factory=list)
+    evidence_records: List[UnifiedEvidenceRecord] = Field(default_factory=list)
+    disclaimer: str = (
+        "Controlled local simulation harness ('Attacker Moves Second'). "
+        "Results represent local test harness observations, NOT live external production attacks."
+    )
+
+
 class AuditRecord(BaseModel):
     audit_id: str
     organization_id: str
@@ -170,5 +396,7 @@ class AuditRecord(BaseModel):
     spep_metrics: SPEPDefenseMetrics = Field(default_factory=SPEPDefenseMetrics)
     business_impact: BusinessImpact
     ceo_summary: CEOSummary
+    evidence_chain: List[UnifiedEvidenceRecord] = Field(default_factory=list)
+    evidence_chain_summary: Optional[EvidenceChainSummary] = None
     llm_reasoning_used: bool = False
     agent_execution_times: Dict[str, float] = Field(default_factory=dict)

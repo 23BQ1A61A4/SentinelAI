@@ -122,7 +122,51 @@ def test_api_stats_endpoint(auth_headers):
     assert "security" in stats
 
 
-def test_html_routes_serving():
+def test_api_endpoints_reject_api_key_in_query_or_body(auth_headers):
+    secret_val = "AIzaFakeSecretTestKey1234567890"
+
+    q_analyze = client.post(
+        f"/api/analyze?api_key={secret_val}",
+        json={"code": clean_sample["code"], "filename": clean_sample["filename"], "language": "Python"},
+        headers=auth_headers,
+    )
+    assert q_analyze.status_code == 400
+    assert secret_val not in q_analyze.text
+
+    q_chat = client.post(
+        f"/api/chat?apikey={secret_val}",
+        json={"question": "What is SQL injection?", "history": []},
+        headers=auth_headers,
+    )
+    assert q_chat.status_code == 400
+    assert secret_val not in q_chat.text
+
+    b_analyze = client.post(
+        "/api/analyze",
+        json={"code": clean_sample["code"], "filename": clean_sample["filename"], "language": "Python", "apiKey": secret_val},
+        headers=auth_headers,
+    )
+    assert b_analyze.status_code == 400
+    assert secret_val not in b_analyze.text
+
+    b_chat = client.post(
+        "/api/chat",
+        json={"question": "What is SQL injection?", "history": [], "apiKey": secret_val},
+        headers=auth_headers,
+    )
+    assert b_chat.status_code == 400
+    assert secret_val not in b_chat.text
+
+    hdr_chat = client.post(
+        "/api/chat",
+        json={"question": "What is SQL injection?", "history": []},
+        headers={**auth_headers, "X-Gemini-Api-Key": secret_val},
+    )
+    assert hdr_chat.status_code == 200
+    assert secret_val not in hdr_chat.text
+
+
+def test_html_routes_and_jwt_frontend_scripts_serving():
     routes = [
         "/",
         "/dashboard.html",
@@ -137,4 +181,33 @@ def test_html_routes_serving():
         res = client.get(r)
         assert res.status_code == 200, f"Route {r} failed with status {res.status_code}"
         assert len(res.content) > 100
+        if r != "/":
+            assert "/js/app.js" in res.text
+
+    app_js = client.get("/js/app.js")
+    assert app_js.status_code == 200
+    assert "ensureAuthenticated" in app_js.text
+    assert "authFetch" in app_js.text
+    assert "downloadAuthenticatedReport" in app_js.text
+
+    for js_route in [
+        "/js/dashboard.js",
+        "/js/analysis.js",
+        "/js/findings.js",
+        "/js/assistant.js",
+        "/js/history.js",
+        "/js/reports.js",
+        "/js/knowledge.js",
+    ]:
+        js_res = client.get(js_route)
+        assert js_res.status_code == 200
+        assert "ensureAuthenticated" in js_res.text or "authFetch" in js_res.text
+
+    analysis_js = client.get("/js/analysis.js").text
+    assert "X-Gemini-Api-Key" in analysis_js
+    assistant_js = client.get("/js/assistant.js").text
+    assert "X-Gemini-Api-Key" in assistant_js
+    reports_js = client.get("/js/reports.js").text
+    assert "downloadAuthenticatedReport" in reports_js
+    assert 'href="/api/reports/' not in reports_js
 

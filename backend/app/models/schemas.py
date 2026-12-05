@@ -98,11 +98,11 @@ class AnalyzeRequest(BaseModel):
     code: str
     filename: Optional[str] = "snippet.py"
     language: Optional[str] = "Auto-detect"
-    apiKey: Optional[str] = None
+    apiKey: Optional[str] = Field(default=None, exclude=True, repr=False)
 
 
 class ChatRequest(BaseModel):
     question: str
     history: List[Dict[str, str]] = Field(default_factory=list)
     analysisContext: Optional[str] = None
-    apiKey: Optional[str] = None
+    apiKey: Optional[str] = Field(default=None, exclude=True, repr=False)

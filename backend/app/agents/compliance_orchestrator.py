@@ -30,6 +30,7 @@ from .roadmap_agent import RoadmapAgent
 from .memory_agent import MemoryAgent
 from .ceo_agent import CEOAgent
 from .report_agent import ReportAgent
+from ..services.evidence_chain_service import build_evidence_chain_for_findings
 
 class ComplianceOrchestrator:
     def __init__(self):
@@ -50,10 +51,13 @@ class ComplianceOrchestrator:
     def run_full_audit(
         self,
         org: OrganizationProfile,
-        api_key: Optional[str] = None
+        api_key: Optional[str] = None,
+        user_id: int = 1,
+        persist: bool = True,
     ) -> AuditRecord:
         """
         Executes the full 11+ agent audit workflow sequentially, tracking execution timings.
+        Set persist=False for read-only/preview computations that must not write DB rows.
         """
         timings: Dict[str, float] = {}
         total_start_time = time.time()
@@ -217,6 +221,16 @@ class ComplianceOrchestrator:
             active_patterns=active_spep if active_spep else ["None active (Operating in Vulnerable Baseline Mode)"]
         )
 
+        # Unified Compliance-and-Security Evidence Chain (Research Innovation 1)
+        t_ev = time.time()
+        evidence_records, evidence_summary = build_evidence_chain_for_findings(
+            audit_id=audit_id,
+            findings=ai_findings,
+            unlinked_compliance_score=overall_compliance,
+            source_type="audit_simulation",
+        )
+        timings["Unified Evidence Chain Engine"] = round((time.time() - t_ev) * 1000, 2)
+
         record = AuditRecord(
             audit_id=audit_id,
             organization_id=org.id,
@@ -239,11 +253,48 @@ class ComplianceOrchestrator:
             spep_metrics=spep_metrics,
             business_impact=business_impact,
             ceo_summary=ceo_summary,
+            evidence_chain=evidence_records,
+            evidence_chain_summary=evidence_summary,
             llm_reasoning_used=llm_used,
             agent_execution_times=timings
         )
 
-        # Save to SQLite database
-        save_compliance_audit(record)
+        # Save to SQLite database only when persistence is requested
+        if persist:
+            save_compliance_audit(record, user_id=user_id)
 
         return record
+
+    def get_agent_health_snapshot(self, audit_timings: Optional[Dict[str, float]] = None) -> List[Dict[str, Any]]:
+        """
+        Inspects actual initialized orchestrator agent instances and combines
+        readiness status with real observed execution timings (ms) from an audit.
+        """
+        timings = audit_timings or {}
+        specs = [
+            ("Policy Agent", self.policy_agent, "analyze_policies", "Maps organizational information security charters", "Policy Agent"),
+            ("Compliance Agent", self.compliance_agent, "evaluate_compliance", "Evaluates ISO/IEC 27001 & NIST CSF 2.0 controls", "Compliance Agent"),
+            ("Red Team Agent", self.red_team_agent, "execute_simulated_attacks", "Simulates OWASP Top 10 for LLM attack vectors", "Red Team Agent"),
+            ("Blue Team Agent", self.blue_team_agent, "evaluate_defenses", "Evaluates WAF, DLP, RBAC, and compensating guards", "Blue Team Agent"),
+            ("Judge Agent", self.judge_agent, "adjudicate_findings", "Adjudicates exploitability & computes CVSS/security scores", "Judge Agent"),
+            ("Risk Agent", self.risk_agent, "assess_risk", "Quantifies Cyber Risk Index (0-100)", "Risk Agent"),
+            ("AI Debate Engine", self.debate_engine, "conduct_debate", "Coordinates multi-turn Red vs Blue vs Judge deliberation", "AI Debate Engine"),
+            ("Decision Agent", self.decision_agent, "issue_decision", "Issues formal compliance verdict & clearance mandate", "Decision Agent"),
+            ("Roadmap Agent", self.roadmap_agent, "build_roadmap", "Builds P1/P2/P3 prioritized remediation plan", "Roadmap Agent"),
+            ("Forecast Agent", self.forecast_agent, "generate_forecast", "Models 30/60/90-day compliance score trajectories", "Forecast Agent"),
+            ("Memory Agent", self.memory_agent, "compare_with_history", "Tracks longitudinal score deltas in SQLite history", "Memory Agent"),
+            ("CEO & Impact Agent", self.ceo_agent, "generate_executive_insights", "Synthesizes executive summaries & financial exposure", "CEO & Business Impact Agent"),
+            ("Report Agent", self.report_agent, "generate_pdf", "Compiles ReportLab PDF, Excel (.xlsx), Markdown & JSON", None),
+        ]
+        snapshot: List[Dict[str, Any]] = []
+        for display_name, instance, method_name, desc, timing_key in specs:
+            healthy = instance is not None and callable(getattr(instance, method_name, None))
+            observed_ms = timings.get(timing_key) if timing_key else None
+            snapshot.append({
+                "name": display_name,
+                "healthy": healthy,
+                "status": "Initialized" if healthy else "Unavailable",
+                "description": desc,
+                "last_execution_ms": round(float(observed_ms), 2) if observed_ms is not None else None,
+            })
+        return snapshot
