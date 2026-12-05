@@ -26,11 +26,14 @@ def setup_database():
     init_db()
 
 def test_user_authentication_preseeded():
-    # Test pre-seeded admin user
-    user = authenticate_user("admin", "admin")
+    # Test pre-seeded admin user with real passphrase
+    user = authenticate_user("admin", "admin123")
     assert user is not None
     assert user["username"] == "admin"
     assert user["role"] == "Super Admin"
+
+    # Hardcoded alias must NOT authenticate
+    assert authenticate_user("admin", "admin") is None
 
     # Test invalid credentials
     invalid_user = authenticate_user("admin", "wrong_password")

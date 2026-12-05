@@ -15,6 +15,8 @@ if str(root_path) not in sys.path:
 import streamlit as st
 import requests
 import json
+import html
+import os
 import time
 import random
 import uuid
@@ -25,6 +27,26 @@ import plotly.graph_objects as go
 import plotly.express as px
 from typing import Dict, Any, List, Optional
 
+
+def esc(value: Any) -> str:
+    """HTML-escapes user/model-controlled text before embedding in HTML blocks."""
+    return html.escape(str(value if value is not None else ""), quote=True)
+
+
+def _complete_login_session(user: Dict[str, Any]):
+    st.session_state["user_authenticated"] = True
+    st.session_state["auth_user_id"] = user["id"]
+    st.session_state["current_user"] = user["username"]
+    st.session_state["auth_real_role"] = user["role"]
+    st.session_state["user_role"] = user["role"]
+    st.session_state["preview_role"] = None
+    st.session_state["user_fullname"] = user["full_name"]
+    st.session_state["user_email"] = user["email"]
+    st.session_state["auth_token"] = create_access_token(
+        username=user["username"], role=user["role"], user_id=user["id"]
+    )
+    st.rerun()
+
 # Page Configuration
 st.set_page_config(
     page_title="SentinelAI — Compliance & AI Security Command Center",
@@ -33,409 +55,13 @@ st.set_page_config(
     initial_sidebar_state="expanded"
 )
 
-# Custom CSS for World-Class Cyber Defense Command Center (Clean Slate High-Contrast Theme)
-st.markdown("""
-<style>
-    /* Global Typography & Palette */
-    @import url('https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap');
+from frontend.theme import THEME, get_global_css, get_plotly_base_layout, score_status_color, risk_status_color
 
-    html, body, [class*="css"] {
-        font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
-        color: #f1f5f9;
-    }
-    
-    .stApp {
-        background: #0d1117;
-        color: #f1f5f9;
-    }
-
-    /* Enforce High Readability on All Sentences & Paragraphs */
-    h1, h2, h3, h4, h5, h6, strong, b {
-        color: #ffffff !important;
-    }
-    p, span, label, div {
-        color: #e2e8f0;
-    }
-    .stMarkdown, .stMarkdown p {
-        color: #e2e8f0 !important;
-    }
-    .stCaption, caption {
-        color: #94a3b8 !important;
-    }
-
-    /* Streamlit Expander High-Contrast */
-    div[data-testid="stExpander"] {
-        background: #161b22 !important;
-        border: 1px solid #30363d !important;
-        border-radius: 8px !important;
-    }
-    div[data-testid="stExpander"] details summary {
-        color: #ffffff !important;
-        font-weight: 600 !important;
-    }
-    div[data-testid="stExpander"] details summary:hover {
-        color: #38bdf8 !important;
-    }
-
-    /* Streamlit Form Widgets / Inputs */
-    label[data-testid="stWidgetLabel"] p {
-        color: #f1f5f9 !important;
-        font-weight: 600 !important;
-    }
-
-    /* Main Container Padding */
-    .block-container {
-        padding-top: 1.8rem;
-        padding-bottom: 3rem;
-        max-width: 1400px;
-    }
-
-    /* Pulsing SOC Radar Beacon */
-    @keyframes pulse-green {
-        0% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.7); }
-        70% { box-shadow: 0 0 0 10px rgba(16, 185, 129, 0); }
-        100% { box-shadow: 0 0 0 0 rgba(16, 185, 129, 0); }
-    }
-    .live-pulse-dot {
-        width: 9px;
-        height: 9px;
-        background: #10b981;
-        border-radius: 50%;
-        display: inline-block;
-        animation: pulse-green 2s infinite;
-        vertical-align: middle;
-        margin-right: 6px;
-    }
-
-    /* Top Command Hero Header */
-    .hero-banner {
-        background: #161b22;
-        border: 1px solid #30363d;
-        border-radius: 14px;
-        padding: 24px 28px;
-        margin-bottom: 24px;
-        box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
-        color: #ffffff;
-        position: relative;
-        overflow: hidden;
-    }
-
-    /* Modern Enterprise KPI Metric Cards */
-    .kpi-card {
-        background: #161b22;
-        border: 1px solid #30363d;
-        border-radius: 12px;
-        padding: 18px 14px;
-        text-align: center;
-        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
-        transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
-        position: relative;
-        overflow: hidden;
-    }
-    .kpi-card::before {
-        content: '';
-        position: absolute;
-        top: 0;
-        left: 0;
-        right: 0;
-        height: 3px;
-        background: linear-gradient(90deg, #38bdf8, #818cf8);
-        box-shadow: 0 0 12px rgba(56, 189, 248, 0.4);
-    }
-    .kpi-card:hover {
-        border-color: #58a6ff;
-        transform: translateY(-2px);
-    }
-    .kpi-value {
-        font-size: 26px;
-        font-weight: 800;
-        letter-spacing: -0.6px;
-        margin: 6px 0 2px 0;
-        font-family: 'Plus Jakarta Sans', sans-serif;
-    }
-    .kpi-label {
-        font-size: 11px;
-        font-weight: 700;
-        text-transform: uppercase;
-        letter-spacing: 1px;
-        color: #94a3b8;
-    }
-    .kpi-sub {
-        font-size: 12px;
-        color: #cbd5e1;
-        font-weight: 500;
-    }
-
-    /* High-Contrast Cyber Severity Pills & Badges */
-    .badge-critical {
-        background: rgba(239, 68, 68, 0.15);
-        color: #fca5a5;
-        padding: 4px 10px;
-        border-radius: 6px;
-        font-size: 11px;
-        font-weight: 700;
-        border: 1px solid rgba(239, 68, 68, 0.45);
-        display: inline-block;
-        letter-spacing: 0.3px;
-        box-shadow: 0 0 10px rgba(239, 68, 68, 0.25);
-    }
-    .badge-high {
-        background: rgba(249, 115, 22, 0.15);
-        color: #fdba74;
-        padding: 4px 10px;
-        border-radius: 6px;
-        font-size: 11px;
-        font-weight: 700;
-        border: 1px solid rgba(249, 115, 22, 0.45);
-        display: inline-block;
-        letter-spacing: 0.3px;
-        box-shadow: 0 0 10px rgba(249, 115, 22, 0.25);
-    }
-    .badge-medium {
-        background: rgba(245, 158, 11, 0.15);
-        color: #fde047;
-        padding: 4px 10px;
-        border-radius: 6px;
-        font-size: 11px;
-        font-weight: 700;
-        border: 1px solid rgba(245, 158, 11, 0.45);
-        display: inline-block;
-        letter-spacing: 0.3px;
-        box-shadow: 0 0 10px rgba(245, 158, 11, 0.25);
-    }
-    .badge-low {
-        background: rgba(16, 185, 129, 0.15);
-        color: #6ee7b7;
-        padding: 4px 10px;
-        border-radius: 6px;
-        font-size: 11px;
-        font-weight: 700;
-        border: 1px solid rgba(16, 185, 129, 0.45);
-        display: inline-block;
-        letter-spacing: 0.3px;
-        box-shadow: 0 0 10px rgba(16, 185, 129, 0.25);
-    }
-
-    /* Verdict Indicators */
-    .verdict-box {
-        padding: 6px 14px;
-        border-radius: 8px;
-        font-weight: 800;
-        font-size: 12px;
-        letter-spacing: 0.6px;
-        text-align: center;
-        display: inline-block;
-    }
-    .verdict-approved {
-        background: rgba(16, 185, 129, 0.15);
-        color: #34d399;
-        border: 1px solid rgba(16, 185, 129, 0.5);
-        box-shadow: 0 0 15px rgba(16, 185, 129, 0.3);
-    }
-    .verdict-conditional {
-        background: rgba(245, 158, 11, 0.15);
-        color: #fbbf24;
-        border: 1px solid rgba(245, 158, 11, 0.5);
-        box-shadow: 0 0 15px rgba(245, 158, 11, 0.25);
-    }
-    .verdict-highrisk {
-        background: rgba(249, 115, 22, 0.15);
-        color: #fb923c;
-        border: 1px solid rgba(249, 115, 22, 0.5);
-        box-shadow: 0 0 15px rgba(249, 115, 22, 0.25);
-    }
-    .verdict-critical {
-        background: rgba(239, 68, 68, 0.15);
-        color: #f87171;
-        border: 1px solid rgba(239, 68, 68, 0.5);
-        box-shadow: 0 0 15px rgba(239, 68, 68, 0.3);
-    }
-
-    /* Clean Enterprise Cards (High-Contrast Slate Theme) */
-    .glass-card {
-        background: #161b22;
-        border: 1px solid #30363d;
-        border-radius: 12px;
-        padding: 22px;
-        margin-bottom: 16px;
-        box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
-        color: #f1f5f9;
-        transition: border-color 0.2s ease, transform 0.2s ease;
-    }
-    .glass-card:hover {
-        border-color: #58a6ff;
-    }
-    .glass-card h1, .glass-card h2, .glass-card h3, .glass-card h4, .glass-card b, .glass-card strong {
-        color: #ffffff !important;
-    }
-    .glass-card p, .glass-card span, .glass-card div, .glass-card li {
-        color: #e2e8f0 !important;
-    }
-    .glass-card code {
-        background: #0d1117 !important;
-        color: #58a6ff !important;
-        border: 1px solid #30363d !important;
-        padding: 2px 6px !important;
-        border-radius: 4px !important;
-    }
-    
-    /* Multi-Agent Deliberation Cards */
-    .debate-card {
-        padding: 18px 22px;
-        border-radius: 12px;
-        margin-bottom: 14px;
-        background: #161b22;
-        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.3);
-        border: 1px solid #30363d;
-        color: #f1f5f9;
-    }
-    .debate-card p {
-        color: #e2e8f0 !important;
-    }
-    .debate-card li {
-        color: #cbd5e1 !important;
-    }
-    .debate-red {
-        border-left: 5px solid #ef4444;
-        background: #1c151b;
-    }
-    .debate-blue {
-        border-left: 5px solid #38bdf8;
-        background: #131c2a;
-    }
-    .debate-judge {
-        border-left: 5px solid #10b981;
-        background: #12211d;
-    }
-
-    /* Executive Certificate Frame */
-    .cert-frame {
-        background: linear-gradient(135deg, rgba(15, 23, 42, 0.95) 0%, rgba(20, 27, 45, 0.95) 100%);
-        border: 2px solid #38bdf8;
-        border-radius: 16px;
-        padding: 32px 28px;
-        text-align: center;
-        box-shadow: 0 0 35px rgba(56, 189, 248, 0.25), inset 0 0 25px rgba(56, 189, 248, 0.08);
-        margin-top: 16px;
-        position: relative;
-        color: #f8fafc;
-    }
-    .cert-frame::before {
-        content: '';
-        position: absolute;
-        top: 6px;
-        left: 6px;
-        right: 6px;
-        bottom: 6px;
-        border: 1px dashed rgba(56, 189, 248, 0.35);
-        border-radius: 12px;
-        pointer-events: none;
-    }
-
-    /* Chips & Micro Tags */
-    .status-chip {
-        background: rgba(56, 189, 248, 0.12);
-        color: #38bdf8;
-        font-size: 11px;
-        font-weight: 700;
-        padding: 4px 10px;
-        border-radius: 6px;
-        border: 1px solid rgba(56, 189, 248, 0.35);
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-    }
-    .spep-chip {
-        background: rgba(129, 140, 248, 0.12);
-        color: #a5b4fc;
-        font-size: 11px;
-        font-weight: 700;
-        padding: 4px 10px;
-        border-radius: 6px;
-        border: 1px solid rgba(129, 140, 248, 0.35);
-        display: inline-flex;
-        align-items: center;
-        gap: 6px;
-    }
-
-    /* Sidebar Styling */
-    section[data-testid="stSidebar"] {
-        background-color: #090d16 !important;
-        border-right: 1px solid rgba(255, 255, 255, 0.08) !important;
-    }
-    
-    /* Button Customizations */
-    .stButton > button {
-        background: linear-gradient(135deg, #0284c7 0%, #4f46e5 100%) !important;
-        color: #ffffff !important;
-        border: 1px solid rgba(255, 255, 255, 0.15) !important;
-        border-radius: 8px !important;
-        font-weight: 600 !important;
-        box-shadow: 0 4px 14px rgba(79, 70, 229, 0.35) !important;
-        transition: all 0.2s ease !important;
-    }
-    .stButton > button:hover {
-        box-shadow: 0 0 20px rgba(56, 189, 248, 0.5) !important;
-        transform: translateY(-1px) !important;
-        border-color: #38bdf8 !important;
-    }
-
-    /* Input & Select Box Dark Polish */
-    .stTextInput > div > div > input,
-    .stTextArea > div > div > textarea,
-    .stSelectbox > div > div,
-    .stNumberInput > div > div > input {
-        background-color: rgba(15, 23, 42, 0.8) !important;
-        color: #f8fafc !important;
-        border: 1px solid rgba(255, 255, 255, 0.12) !important;
-        border-radius: 8px !important;
-    }
-    .stTextInput > div > div > input:focus,
-    .stTextArea > div > div > textarea:focus {
-        border-color: #38bdf8 !important;
-        box-shadow: 0 0 10px rgba(56, 189, 248, 0.3) !important;
-    }
-
-    /* Streamlit Tabs Polish */
-    button[data-baseweb="tab"] {
-        color: #94a3b8 !important;
-        font-weight: 600 !important;
-        font-size: 13px !important;
-        padding: 8px 16px !important;
-    }
-    button[data-baseweb="tab"][aria-selected="true"] {
-        color: #38bdf8 !important;
-        border-bottom: 2px solid #38bdf8 !important;
-        background: rgba(56, 189, 248, 0.08) !important;
-        border-radius: 6px 6px 0 0 !important;
-    }
-
-    /* Streamlit Expander Polish */
-    div[data-testid="stExpander"] {
-        border: 1px solid rgba(255, 255, 255, 0.08) !important;
-        background-color: rgba(15, 23, 42, 0.6) !important;
-        border-radius: 10px !important;
-    }
-    div[data-testid="stExpander"] summary {
-        color: #f8fafc !important;
-        font-weight: 600 !important;
-    }
-    
-    /* Code block refinements */
-    code {
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 12px;
-        background: rgba(15, 23, 42, 0.85);
-        color: #38bdf8;
-        padding: 2px 6px;
-        border-radius: 4px;
-        border: 1px solid rgba(56, 189, 248, 0.25);
-    }
-</style>
-""", unsafe_allow_html=True)
+# Apply Centralized Classic Soft-Pastel Theme CSS
+st.markdown(get_global_css(), unsafe_allow_html=True)
 
 # Backend Imports & Services
-API_BASE_URL = "http://localhost:8000"
+API_BASE_URL = os.getenv("SENTINEL_API_URL", "http://localhost:8000")
 from backend.app.agents.compliance_orchestrator import ComplianceOrchestrator
 from backend.app.data.dummy_organizations import ORGANIZATION_PROFILES, get_organization_by_id
 from backend.app.models.compliance_schemas import OrganizationProfile, AuditRecord
@@ -446,8 +72,9 @@ from backend.app.database import (
     authenticate_user,
     register_user,
     get_all_users,
-    update_user_role,
-    update_user_status,
+    admin_create_user,
+    admin_update_user_role,
+    admin_update_user_status,
     log_security_event,
     get_security_logs
 )
@@ -455,11 +82,13 @@ from backend.app.agents.report_agent import ReportAgent
 from backend.app.services.excel_generator import generate_excel_report
 from backend.app.services.hasher import generate_certificate_hash
 from backend.app.services.rag_service import rag_service
+from backend.app.services.security import create_access_token, verify_access_token
 from backend.app.data.spep_framework import (
     sanitize_dual_channel_prompt,
     enforce_cloud_api_confinement,
     compute_cosine_trigger_score,
     verify_step_up_authorization,
+    scan_and_mask_dlp,
     CLOUD_API_WHITELISTS
 )
 from backend.app.data.innovative_modules import (
@@ -475,14 +104,18 @@ report_agent = ReportAgent()
 
 # Helper: Execute Dynamic Audit
 def run_dynamic_audit(profile: OrganizationProfile, api_key: str = "") -> Dict[str, Any]:
-    try:
-        url = f"{API_BASE_URL}/audit/custom"
-        params = {"api_key": api_key} if api_key else {}
-        resp = requests.post(url, json=profile.model_dump(), params=params, timeout=4)
-        if resp.status_code == 200:
-            return resp.json()
-    except Exception:
-        pass
+    token = st.session_state.get("auth_token", "")
+    if token:
+        try:
+            url = f"{API_BASE_URL}/audit/custom"
+            headers = {"Authorization": f"Bearer {token}"}
+            if api_key and api_key.strip():
+                headers["X-Gemini-Api-Key"] = api_key.strip()
+            resp = requests.post(url, json=profile.model_dump(), headers=headers, timeout=4)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            pass
     record = orchestrator.run_full_audit(org=profile, api_key=api_key)
     return record.model_dump()
 
@@ -638,17 +271,25 @@ def mask_output_tokens(model_output: str) -> str:
 # ---------------- SESSION INITIALIZATION ----------------
 if "user_authenticated" not in st.session_state:
     st.session_state["user_authenticated"] = False
+    st.session_state["auth_user_id"] = None
     st.session_state["current_user"] = None
-    st.session_state["user_role"] = "CISO"
-    st.session_state["user_fullname"] = "Elena Rostova (CISO)"
-    st.session_state["user_email"] = "ciso@sentinelai.security"
+    st.session_state["auth_real_role"] = None
+    st.session_state["user_role"] = None
+    st.session_state["preview_role"] = None
+    st.session_state["user_fullname"] = ""
+    st.session_state["user_email"] = ""
+    st.session_state["auth_token"] = ""
 
 if "current_profile" not in st.session_state:
     st.session_state["current_profile"] = get_organization_by_id("org-fintech-01")
 
 if "audit_executed" not in st.session_state:
     st.session_state["audit_executed"] = True
-    st.session_state["active_audit"] = run_dynamic_audit(st.session_state["current_profile"])
+    existing_audits = get_all_compliance_audits()
+    if existing_audits:
+        st.session_state["active_audit"] = existing_audits[0].model_dump()
+    else:
+        st.session_state["active_audit"] = run_dynamic_audit(st.session_state["current_profile"])
 
 if "chat_history" not in st.session_state:
     st.session_state["chat_history"] = []
@@ -667,70 +308,58 @@ if "copilot_messages" not in st.session_state:
 
 # ---------------- AUTHENTICATION & ACCESS CONTROL GATEWAY ----------------
 if not st.session_state.get("user_authenticated", False):
-    st.markdown("""
-    <div style="text-align: center; margin-bottom: 24px; padding-top: 10px;">
-        <span style="font-size: 50px; filter: drop-shadow(0 0 20px rgba(56, 189, 248, 0.7));">🛡️</span>
-        <h1 style="font-size: 34px; font-weight: 800; background: linear-gradient(135deg, #ffffff 0%, #38bdf8 50%, #818cf8 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; margin: 8px 0 4px 0; letter-spacing: -0.8px;">
+    st.markdown(f"""
+    <div style="text-align: center; margin-bottom: 24px; padding-top: 8px;">
+        <div style="font-size: 40px; margin-bottom: 6px;">🛡️</div>
+        <h1 style="font-size: 32px; font-weight: 800; color: {THEME['heading_text']}; margin: 0 0 6px 0; letter-spacing: -0.6px;">
             SENTINEL AI
         </h1>
-        <p style="color: #94a3b8; font-size: 14px; margin: 0; font-weight: 700; letter-spacing: 1px;">
-            ENTERPRISE AI SECURITY & COMPLIANCE GOVERNANCE PLATFORM
+        <p style="color: {THEME['secondary_text']}; font-size: 13px; margin: 0; font-weight: 600; letter-spacing: 0.8px; text-transform: uppercase;">
+            Enterprise AI Security &amp; Compliance Governance Platform
         </p>
         <div style="margin-top: 12px; display: flex; justify-content: center; gap: 8px; flex-wrap: wrap;">
-            <span class="status-chip"><span class="live-pulse-dot"></span>AIR-GAPPED DEFENSE ACTIVE</span>
-            <span class="status-chip" style="color: #38bdf8; border-color: rgba(56, 189, 248, 0.35);">ISO/IEC 27001 & NIST CSF 2.0</span>
-            <span class="status-chip" style="color: #a5b4fc; border-color: rgba(129, 140, 248, 0.35);">OWASP TOP 10 FOR LLMS</span>
-            <span class="status-chip" style="color: #34d399; border-color: rgba(52, 211, 153, 0.35);">INDIAN DPDP ACT 2023 READY</span>
+            <span class="status-chip" style="color: {THEME['primary_teal']};">Air-Gapped Defense Active</span>
+            <span class="status-chip" style="color: {THEME['heading_text']}; background-color: {THEME['card_bg']};">ISO/IEC 27001 &amp; NIST CSF 2.0</span>
+            <span class="status-chip" style="color: {THEME['heading_text']}; background-color: rgba(168, 201, 184, 0.35);">OWASP Top 10 for LLMs</span>
+            <span class="status-chip" style="color: {THEME['heading_text']}; background-color: rgba(169, 204, 223, 0.35);">DPDP Act 2023 Ready</span>
         </div>
     </div>
     """, unsafe_allow_html=True)
 
-    col_l1, col_l2 = st.columns([1.1, 1.3], gap="large")
+    col_l1, col_l2 = st.columns([1.05, 1.35], gap="large")
 
     with col_l1:
-        st.markdown("""
-        <div class="glass-card" style="border: 1px solid rgba(56, 189, 248, 0.3); box-shadow: 0 0 25px rgba(56, 189, 248, 0.1);">
-            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 14px;">
-                <span style="font-size: 24px;">🔑</span>
+        st.markdown(f"""
+        <div class="glass-card" style="border-top: 3px solid {THEME['primary_teal']};">
+            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 6px;">
+                <span style="font-size: 20px;">🔑</span>
                 <div>
-                    <h3 style="margin: 0; font-size: 18px; font-weight: 800; color: #ffffff;">Enterprise Sign In</h3>
-                    <p style="margin: 0; font-size: 12px; color: #94a3b8;">Role-based authentication & MFA session gate</p>
+                    <h3 style="margin: 0; font-size: 18px; font-weight: 700; color: {THEME['heading_text']};">Enterprise Sign In</h3>
+                    <p style="margin: 2px 0 0 0; font-size: 12px; color: {THEME['secondary_text']};">Role-based authentication enclave</p>
                 </div>
             </div>
+        </div>
         """, unsafe_allow_html=True)
 
         login_u = st.text_input("Corporate Username or Email:", value="", placeholder="e.g. admin, ciso, compliance, etc.", key="login_u")
         login_p = st.text_input("Security Key / Passphrase:", value="", type="password", placeholder="Enter your passphrase", key="login_p")
         
-        c_mfa1, c_mfa2 = st.columns([1, 1])
-        with c_mfa1:
-            login_otp = st.text_input("MFA 6-Digit Token (TOTP):", value="749201", key="login_otp")
-        with c_mfa2:
-            st.markdown("<div style='height: 28px;'></div>", unsafe_allow_html=True)
-            st.caption("🔒 Hardware Token Synced")
+        st.caption("ℹ️ Password authentication active (hardware TOTP MFA is not configured in local mode).")
 
         rem_me = st.checkbox("Remember this terminal session", value=True)
 
-        if st.button("🚀 Sign In to Security Enclave", type="primary", use_container_width=True):
+        if st.button("Sign In to Security Enclave", type="primary", use_container_width=True):
             if login_u and login_p:
                 user = authenticate_user(login_u.strip(), login_p.strip())
                 if user:
                     if user.get("status") == "Deactivated":
                         st.error("Account suspended. Contact platform Super Admin.")
                     else:
-                        st.session_state["user_authenticated"] = True
-                        st.session_state["current_user"] = user["username"]
-                        st.session_state["user_role"] = user["role"]
-                        st.session_state["user_fullname"] = user["full_name"]
-                        st.session_state["user_email"] = user["email"]
-                        st.toast(f"Welcome, {user['full_name']}! Redirecting to {user['role']} Enclave...", icon="✅")
-                        st.rerun()
+                        _complete_login_session(user)
                 else:
                     st.error("Invalid credentials. Please verify your username and password, or use 1-click demo logins on the right.")
             else:
                 st.warning("Please enter username and password.")
-
-        st.markdown("</div>", unsafe_allow_html=True)
 
         with st.expander("❓ Forgot Password / Credential Reset"):
             f_email = st.text_input("Registered Corporate Email:")
@@ -756,126 +385,101 @@ if not st.session_state.get("user_authenticated", False):
                     st.warning("Username and password are required.")
 
     with col_l2:
-        st.markdown("""
-        <div class="glass-card" style="border: 1px solid rgba(129, 140, 248, 0.35); box-shadow: 0 0 25px rgba(129, 140, 248, 0.1);">
-            <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px;">
-                <div style="display: flex; align-items: center; gap: 8px;">
-                    <span style="font-size: 22px;">⚡</span>
+        st.markdown(f"""
+        <div class="glass-card" style="border-top: 3px solid {THEME['soft_blue']};">
+            <div style="display: flex; align-items: center; justify-content: space-between;">
+                <div style="display: flex; align-items: center; gap: 10px;">
+                    <span style="font-size: 20px;">🏛️</span>
                     <div>
-                        <h3 style="margin: 0; font-size: 18px; font-weight: 800; color: #ffffff;">1-Click Role-Based Quick Demo Access</h3>
-                        <p style="margin: 0; font-size: 12px; color: #94a3b8;">Experience how each enterprise persona sees a tailored workspace</p>
+                        <h3 style="margin: 0; font-size: 18px; font-weight: 700; color: {THEME['heading_text']};">Role-Based Quick Demo Access</h3>
+                        <p style="margin: 2px 0 0 0; font-size: 12px; color: {THEME['secondary_text']};">Select an enterprise persona to inspect its tailored governance workspace</p>
                     </div>
                 </div>
                 <span class="status-chip" style="font-size: 10px;">DEMO PRESETS</span>
             </div>
+        </div>
         """, unsafe_allow_html=True)
 
         # 6 Persona Quick Login Buttons in 2x3 Grid
         p_row1_1, p_row1_2 = st.columns(2)
         with p_row1_1:
-            st.markdown("""
-            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px; margin-bottom: 8px;">
-                <b style="color: #38bdf8; font-size: 13px;">👑 Super Admin</b><br/>
-                <span style="font-size: 11px; color: #94a3b8;">Full system access • Users • System Health</span>
+            st.markdown(f"""
+            <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-left: 3px solid {THEME['primary_teal']}; border-radius: 8px; padding: 12px; margin-bottom: 8px;">
+                <b style="color: {THEME['heading_text']}; font-size: 13px;">👑 Super Admin</b><br/>
+                <span style="font-size: 11px; color: {THEME['body_text']};">Full system access • Users • System Health</span>
             </div>
             """, unsafe_allow_html=True)
-            if st.button("👑 Sign In as Super Admin", use_container_width=True):
+            if st.button("Sign In as Super Admin", use_container_width=True):
                 user = authenticate_user("admin", "admin123")
-                st.session_state["user_authenticated"] = True
-                st.session_state["current_user"] = user["username"]
-                st.session_state["user_role"] = user["role"]
-                st.session_state["user_fullname"] = user["full_name"]
-                st.session_state["user_email"] = user["email"]
-                st.rerun()
+                if user:
+                    _complete_login_session(user)
 
         with p_row1_2:
-            st.markdown("""
-            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px; margin-bottom: 8px;">
-                <b style="color: #818cf8; font-size: 13px;">👔 CISO (Executive)</b><br/>
-                <span style="font-size: 11px; color: #94a3b8;">High-level KPIs • Financial loss • Outages</span>
+            st.markdown(f"""
+            <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-left: 3px solid {THEME['informational']}; border-radius: 8px; padding: 12px; margin-bottom: 8px;">
+                <b style="color: {THEME['heading_text']}; font-size: 13px;">👔 CISO (Executive)</b><br/>
+                <span style="font-size: 11px; color: {THEME['body_text']};">Executive KPIs • Financial loss • Outages</span>
             </div>
             """, unsafe_allow_html=True)
-            if st.button("👔 Sign In as CISO", use_container_width=True):
+            if st.button("Sign In as CISO", use_container_width=True):
                 user = authenticate_user("ciso", "ciso123")
-                st.session_state["user_authenticated"] = True
-                st.session_state["current_user"] = user["username"]
-                st.session_state["user_role"] = user["role"]
-                st.session_state["user_fullname"] = user["full_name"]
-                st.session_state["user_email"] = user["email"]
-                st.rerun()
+                if user:
+                    _complete_login_session(user)
 
         p_row2_1, p_row2_2 = st.columns(2)
         with p_row2_1:
-            st.markdown("""
-            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px; margin-bottom: 8px;">
-                <b style="color: #34d399; font-size: 13px;">⚖️ Compliance Officer</b><br/>
-                <span style="font-size: 11px; color: #94a3b8;">ISO 27001 • NIST CSF • DPDP Act 2023</span>
+            st.markdown(f"""
+            <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-left: 3px solid {THEME['success']}; border-radius: 8px; padding: 12px; margin-bottom: 8px;">
+                <b style="color: {THEME['heading_text']}; font-size: 13px;">⚖️ Compliance Officer</b><br/>
+                <span style="font-size: 11px; color: {THEME['body_text']};">ISO 27001 • NIST CSF • DPDP Act 2023</span>
             </div>
             """, unsafe_allow_html=True)
-            if st.button("⚖️ Sign In as Compliance", use_container_width=True):
+            if st.button("Sign In as Compliance", use_container_width=True):
                 user = authenticate_user("compliance", "comp123")
-                st.session_state["user_authenticated"] = True
-                st.session_state["current_user"] = user["username"]
-                st.session_state["user_role"] = user["role"]
-                st.session_state["user_fullname"] = user["full_name"]
-                st.session_state["user_email"] = user["email"]
-                st.rerun()
+                if user:
+                    _complete_login_session(user)
 
         with p_row2_2:
-            st.markdown("""
-            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px; margin-bottom: 8px;">
-                <b style="color: #f59e0b; font-size: 13px;">💻 AI Engineer</b><br/>
-                <span style="font-size: 11px; color: #94a3b8;">14 Controls Studio • Red Teaming • LLM WAF</span>
+            st.markdown(f"""
+            <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-left: 3px solid {THEME['warning']}; border-radius: 8px; padding: 12px; margin-bottom: 8px;">
+                <b style="color: {THEME['heading_text']}; font-size: 13px;">💻 AI Engineer</b><br/>
+                <span style="font-size: 11px; color: {THEME['body_text']};">14 Controls Studio • Red Teaming • LLM WAF</span>
             </div>
             """, unsafe_allow_html=True)
-            if st.button("💻 Sign In as AI Engineer", use_container_width=True):
+            if st.button("Sign In as AI Engineer", use_container_width=True):
                 user = authenticate_user("ai_engineer", "dev123")
-                st.session_state["user_authenticated"] = True
-                st.session_state["current_user"] = user["username"]
-                st.session_state["user_role"] = user["role"]
-                st.session_state["user_fullname"] = user["full_name"]
-                st.session_state["user_email"] = user["email"]
-                st.rerun()
+                if user:
+                    _complete_login_session(user)
 
         p_row3_1, p_row3_2 = st.columns(2)
         with p_row3_1:
-            st.markdown("""
-            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px; margin-bottom: 8px;">
-                <b style="color: #f43f5e; font-size: 13px;">🚨 SOC Analyst</b><br/>
-                <span style="font-size: 11px; color: #94a3b8;">Live alerts • Red vs Blue Deliberation</span>
+            st.markdown(f"""
+            <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-left: 3px solid {THEME['critical']}; border-radius: 8px; padding: 12px; margin-bottom: 8px;">
+                <b style="color: {THEME['heading_text']}; font-size: 13px;">🚨 SOC Analyst</b><br/>
+                <span style="font-size: 11px; color: {THEME['body_text']};">Live alerts • Red vs Blue Deliberation</span>
             </div>
             """, unsafe_allow_html=True)
-            if st.button("🚨 Sign In as SOC Analyst", use_container_width=True):
+            if st.button("Sign In as SOC Analyst", use_container_width=True):
                 user = authenticate_user("soc_analyst", "soc123")
-                st.session_state["user_authenticated"] = True
-                st.session_state["current_user"] = user["username"]
-                st.session_state["user_role"] = user["role"]
-                st.session_state["user_fullname"] = user["full_name"]
-                st.session_state["user_email"] = user["email"]
-                st.rerun()
+                if user:
+                    _complete_login_session(user)
 
         with p_row3_2:
-            st.markdown("""
-            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px; margin-bottom: 8px;">
-                <b style="color: #e2e8f0; font-size: 13px;">📑 External Auditor</b><br/>
-                <span style="font-size: 11px; color: #94a3b8;">Read-Only audit • SHA-256 validation</span>
+            st.markdown(f"""
+            <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-left: 3px solid {THEME['secondary_text']}; border-radius: 8px; padding: 12px; margin-bottom: 8px;">
+                <b style="color: {THEME['heading_text']}; font-size: 13px;">📑 External Auditor</b><br/>
+                <span style="font-size: 11px; color: {THEME['body_text']};">Read-Only audit • SHA-256 validation</span>
             </div>
             """, unsafe_allow_html=True)
-            if st.button("📑 Sign In as External Auditor", use_container_width=True):
+            if st.button("Sign In as External Auditor", use_container_width=True):
                 user = authenticate_user("auditor", "audit123")
-                st.session_state["user_authenticated"] = True
-                st.session_state["current_user"] = user["username"]
-                st.session_state["user_role"] = user["role"]
-                st.session_state["user_fullname"] = user["full_name"]
-                st.session_state["user_email"] = user["email"]
-                st.rerun()
+                if user:
+                    _complete_login_session(user)
 
-        st.markdown("</div>", unsafe_allow_html=True)
-
-    st.markdown("""
-    <div style="text-align: center; margin-top: 24px; padding: 14px; background: rgba(15, 23, 42, 0.5); border-radius: 10px; border: 1px solid rgba(255, 255, 255, 0.05);">
-        <span style="font-size: 11px; color: #64748b; letter-spacing: 0.5px;">
-            🔒 ZERO-EGRESS AIR-GAPPED SOC ENCLAVE • LOCALIZED SQLITE RELATIONAL AUDIT LOGS • SHA-256 DIGITAL INTEGRITY CLEARANCE
+    st.markdown(f"""
+    <div style="text-align: center; margin-top: 22px; padding: 12px; background: {THEME['card_bg']}; border-radius: 8px; border: 1px solid {THEME['border']};">
+        <span style="font-size: 11px; color: {THEME['secondary_text']}; letter-spacing: 0.4px; font-weight: 500;">
+            🔒 Zero-Egress SOC Enclave • SQLite Audit Logs • SHA-256 Digital Integrity Clearance
         </span>
     </div>
     """, unsafe_allow_html=True)
@@ -883,10 +487,29 @@ if not st.session_state.get("user_authenticated", False):
 
 
 # ---------------- AUTHENTICATED ENCLAVE CONTEXT ----------------
-current_role = st.session_state.get("user_role", "Super Admin")
-current_fullname = st.session_state.get("user_fullname", "Elena Rostova (CISO)")
-current_username = st.session_state.get("current_user", "ciso")
-current_email = st.session_state.get("user_email", "ciso@sentinelai.security")
+_auth_token = st.session_state.get("auth_token", "")
+_token_payload = verify_access_token(_auth_token)
+if not _token_payload or _token_payload.get("role") != st.session_state.get("auth_real_role"):
+    st.session_state["user_authenticated"] = False
+    st.session_state["auth_user_id"] = None
+    st.session_state["auth_real_role"] = None
+    st.session_state["preview_role"] = None
+    st.session_state["current_user"] = None
+    st.session_state["user_role"] = None
+    st.session_state["auth_token"] = ""
+    st.rerun()
+
+real_role = _token_payload["role"]
+real_user_id = int(_token_payload["uid"])
+if real_role != "Super Admin":
+    st.session_state["preview_role"] = None
+
+preview_role = st.session_state.get("preview_role") if real_role == "Super Admin" else None
+current_role = preview_role or real_role
+st.session_state["user_role"] = current_role
+current_fullname = st.session_state.get("user_fullname", _token_payload["sub"])
+current_username = _token_payload["sub"]
+current_email = st.session_state.get("user_email", "")
 
 # Role-Based Dynamic Navigation Structure
 ROLE_NAVIGATION = {
@@ -955,98 +578,162 @@ ROLE_NAVIGATION = {
 
 available_pages = ROLE_NAVIGATION.get(current_role, ROLE_NAVIGATION["Super Admin"])
 
+NAV_GROUPS = [
+    ("Core Overview", [
+        "👔 CISO Executive Dashboard",
+        "🏢 Onboard & Audit Application",
+        "💬 AI Security Copilot",
+    ]),
+    ("Security & Agents", [
+        "🧪 AI Security Lab & Testbed",
+        "🛡️ AI Security (OWASP Top 10)",
+        "🤖 12 AI Agents & Debate",
+        "🚨 SOC Operations & Arena",
+    ]),
+    ("Compliance & Risk", [
+        "📋 GRC Compliance Dashboard",
+        "📋 Standards Evidence Inspection",
+        "📚 Threat & Control Matrix",
+        "🛡️ Evidence & Defense Benchmarks",
+        "🚨 Risk & Financial Impact",
+        "📈 30/60/90-Day Forecast",
+        "🗺️ Remediation Roadmap",
+        "🧠 Historical Audit Memory",
+    ]),
+    ("Governance & Admin", [
+        "📄 Reports & Certificates",
+        "📑 External Auditor Portal",
+        "🛠️ Admin Console",
+        "📜 Security Event Logs (SIEM)",
+        "⚙️ Settings & System Health",
+    ]),
+]
+
+if "active_page" not in st.session_state or st.session_state["active_page"] not in available_pages:
+    default_home = "👔 CISO Executive Dashboard" if "👔 CISO Executive Dashboard" in available_pages else available_pages[0]
+    st.session_state["active_page"] = default_home
+
+page_nav = st.session_state["active_page"]
+
 # ---------------- SIDEBAR NAVIGATION ----------------
 with st.sidebar:
-    st.markdown("""
-    <div style="display: flex; align-items: center; gap: 12px; margin-bottom: 12px; padding: 4px 0;">
-        <span style="font-size: 32px; filter: drop-shadow(0 0 10px rgba(56, 189, 248, 0.5));">🛡️</span>
-        <div>
-            <h3 style="margin: 0; font-size: 21px; font-weight: 800; background: linear-gradient(135deg, #ffffff 0%, #38bdf8 100%); -webkit-background-clip: text; -webkit-text-fill-color: transparent; letter-spacing: -0.5px;">SentinelAI</h3>
-            <span style="font-size: 10px; color: #94a3b8; font-weight: 700; letter-spacing: 1.2px; text-transform: uppercase;">ENTERPRISE SOC V3.0</span>
-        </div>
-    </div>
-    """, unsafe_allow_html=True)
-
-    role_color = "#38bdf8" if current_role == "Super Admin" else ("#818cf8" if current_role == "CISO" else ("#34d399" if current_role == "Compliance Officer" else ("#f59e0b" if current_role == "AI Engineer" else ("#f43f5e" if current_role == "SOC Analyst" else "#e2e8f0"))))
-
-    # Active User Profile Card
     st.markdown(f"""
-    <div style="background: #161b22; border: 1px solid #30363d; border-radius: 12px; padding: 14px; margin-bottom: 14px; box-shadow: 0 4px 14px rgba(0,0,0,0.3);">
-        <div style="font-size: 10px; color: #8b949e; font-weight: 700; text-transform: uppercase; letter-spacing: 1px;">AUTHENTICATED ENCLAVE</div>
-        <div style="font-size: 14px; font-weight: 800; color: #ffffff; margin-top: 3px;">{current_fullname}</div>
-        <div style="margin-top: 4px;">
-            <span class="status-chip" style="font-size: 10px; color: {role_color}; border-color: {role_color}55;">
-                <span class="live-pulse-dot" style="background: {role_color};"></span>{current_role.upper()}
-            </span>
+    <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 14px; padding: 4px 2px;">
+        <span style="font-size: 28px;">🛡️</span>
+        <div>
+            <h3 style="margin: 0; font-size: 20px; font-weight: 800; color: {THEME['heading_text']}; letter-spacing: -0.4px;">SentinelAI</h3>
+            <span style="font-size: 10px; color: {THEME['secondary_text']}; font-weight: 700; letter-spacing: 1px; text-transform: uppercase;">Enterprise Governance</span>
         </div>
-        <div style="font-size: 11px; color: #8b949e; margin-top: 5px;">User: @{current_username}</div>
     </div>
     """, unsafe_allow_html=True)
 
-    # Persona Switcher for Role-Based Navigation
-    persona_options = ["👑 Super Admin", "👔 CISO", "⚖️ Compliance Officer", "💻 AI Engineer", "🚨 SOC Analyst", "📑 External Auditor"]
-    current_persona_idx = 0
-    for idx, p_opt in enumerate(persona_options):
-        if current_role in p_opt:
-            current_persona_idx = idx
-            break
-
-    selected_persona_switch = st.selectbox(
-        "🎭 Switch Enterprise Persona:",
-        options=persona_options,
-        index=current_persona_idx
+    role_color = THEME["primary_teal"] if current_role in ("Super Admin", "Compliance Officer") else (
+        THEME["informational"] if current_role == "CISO" else (
+            THEME["warning"] if current_role == "AI Engineer" else (
+                THEME["critical"] if current_role == "SOC Analyst" else THEME["secondary_text"]
+            )
+        )
     )
-    new_clean_role = selected_persona_switch.split(maxsplit=1)[1] if " " in selected_persona_switch else selected_persona_switch
-    if new_clean_role != current_role:
-        st.session_state["user_role"] = new_clean_role
-        st.rerun()
 
-    if st.button("🚪 Sign Out of Enclave", use_container_width=True):
-        log_security_event(current_username, current_role, "User Logged Out")
-        st.session_state["user_authenticated"] = False
-        st.session_state["current_user"] = None
-        st.session_state["user_role"] = None
-        st.rerun()
+    # Active User Profile Card (White surface on Warm Cream sidebar)
+    st.markdown(f"""
+    <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; box-shadow: 0 1px 4px rgba(38, 59, 67, 0.05);">
+        <div style="font-size: 10px; color: {THEME['secondary_text']}; font-weight: 700; text-transform: uppercase; letter-spacing: 0.8px;">Authenticated Enclave</div>
+        <div style="font-size: 14px; font-weight: 700; color: {THEME['heading_text']}; margin-top: 3px;">{esc(current_fullname)}</div>
+        <div style="margin-top: 6px; display: flex; flex-wrap: wrap; gap: 4px; align-items: center;">
+            <span style="background-color: rgba(40, 121, 103, 0.10); color: {role_color}; border: 1px solid {THEME['border']}; font-size: 10px; font-weight: 700; padding: 2px 8px; border-radius: 4px; display: inline-block;">
+                {esc(real_role.upper())}
+            </span>
+            {f'<span style="background-color: rgba(196, 154, 90, 0.14); color: {THEME["warning"]}; border: 1px solid {THEME["border"]}; font-size: 9px; font-weight: 700; padding: 2px 6px; border-radius: 4px; display: inline-block;">PREVIEW: {esc(current_role.upper())}</span>' if preview_role else ''}
+        </div>
+        <div style="font-size: 11px; color: {THEME['secondary_text']}; margin-top: 5px;">@{esc(current_username)}</div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Persona Layout Preview (Strictly restricted to authenticated Super Admin; NEVER alters real role or JWT)
+    if real_role == "Super Admin":
+        persona_options = ["👑 Super Admin", "👔 CISO", "⚖️ Compliance Officer", "💻 AI Engineer", "🚨 SOC Analyst", "📑 External Auditor"]
+        current_persona_idx = 0
+        for idx, p_opt in enumerate(persona_options):
+            if current_role in p_opt:
+                current_persona_idx = idx
+                break
+
+        selected_persona_switch = st.selectbox(
+            "👁️ Preview Role Layout (View Only):",
+            options=persona_options,
+            index=current_persona_idx
+        )
+        new_clean_role = selected_persona_switch.split(maxsplit=1)[1] if " " in selected_persona_switch else selected_persona_switch
+        desired_preview = None if new_clean_role == real_role else new_clean_role
+        if desired_preview != st.session_state.get("preview_role"):
+            st.session_state["preview_role"] = desired_preview
+            st.rerun()
 
     st.markdown("---")
-    page_nav = st.radio("Navigation Portal:", available_pages)
+    # Grouped Logical Sidebar Menu (Active = Muted Teal #287967 + White Text)
+    for group_title, group_items in NAV_GROUPS:
+        visible_items = [p for p in group_items if p in available_pages]
+        if not visible_items:
+            continue
+        st.markdown(f"<div class='sidebar-section-label'>{esc(group_title)}</div>", unsafe_allow_html=True)
+        for item in visible_items:
+            is_active = (page_nav == item)
+            if st.button(
+                item,
+                key=f"nav_{item}",
+                type="primary" if is_active else "secondary",
+                use_container_width=True,
+            ):
+                st.session_state["active_page"] = item
+                st.rerun()
 
     st.markdown("---")
     if current_role != "External Auditor":
-        st.markdown("### 🏢 Quick Switch Profile")
+        st.markdown(f"<div class='sidebar-section-label'>Organization Profile</div>", unsafe_allow_html=True)
         org_presets = {org.id: f"{org.name} ({org.industry.split()[0]})" for org in ORGANIZATION_PROFILES}
         
         selected_preset = st.selectbox(
-            "Load Baseline Industry Scenario:",
+            "Baseline Industry Scenario:",
             options=list(org_presets.keys()),
             format_func=lambda x: org_presets[x]
         )
 
         col_btn1, col_btn2 = st.columns(2)
         with col_btn1:
-            if st.button("📥 Load Preset", use_container_width=True):
+            if st.button("📥 Load Preset", type="primary", use_container_width=True):
                 st.session_state["current_profile"] = get_organization_by_id(selected_preset)
                 st.session_state["active_audit"] = run_dynamic_audit(st.session_state["current_profile"])
                 st.toast(f"Loaded {get_organization_by_id(selected_preset).name}!", icon="📥")
                 st.rerun()
 
         with col_btn2:
-            if st.button("🎲 Randomize", use_container_width=True):
+            if st.button("🎲 Randomize", type="primary", use_container_width=True):
                 st.session_state["current_profile"] = generate_random_scenario()
                 st.session_state["active_audit"] = run_dynamic_audit(st.session_state["current_profile"])
                 st.toast("Generated new random enterprise scenario!", icon="🎲")
                 st.rerun()
         st.markdown("---")
     else:
-        st.markdown("""
-        <div style="background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.25); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
-            <b style="color: #fca5a5; font-size: 11px;">🔒 READ-ONLY ENCLAVE</b><br/>
-            <span style="font-size: 11px; color: #94a3b8;">Profile switching & control tampering disabled for External Auditor role.</span>
+        st.markdown(f"""
+        <div style="background: rgba(184, 92, 92, 0.10); border: 1px solid rgba(184, 92, 92, 0.3); border-radius: 8px; padding: 10px; margin-bottom: 12px;">
+            <b style="color: {THEME['critical']}; font-size: 11px;">🔒 READ-ONLY ENCLAVE</b><br/>
+            <span style="font-size: 11px; color: {THEME['body_text']};">Profile switching & control modifications disabled for External Auditor role.</span>
         </div>
         """, unsafe_allow_html=True)
 
-    st.success("🟢 12 Autonomous Agents Active")
-    st.caption("Policy • Compliance • Risk • Red Team • Blue Team • Judge • Debate • Decision • Forecast • Roadmap • Memory • Report")
+    if st.button("🚪 Sign Out of Enclave", type="primary", use_container_width=True):
+        log_security_event(current_username, real_role, "User Logged Out")
+        st.session_state["user_authenticated"] = False
+        st.session_state["auth_user_id"] = None
+        st.session_state["auth_real_role"] = None
+        st.session_state["preview_role"] = None
+        st.session_state["current_user"] = None
+        st.session_state["user_role"] = None
+        st.session_state["auth_token"] = ""
+        st.rerun()
+
+    st.caption("12 Autonomous Agents Active • ISO / NIST / OWASP LLM")
 
 
 active_profile: OrganizationProfile = st.session_state["current_profile"]
@@ -1056,33 +743,32 @@ audit = st.session_state["active_audit"]
 # ---------------- TOP COMMAND HERO BANNER ----------------
 st.markdown(f"""
 <div class="hero-banner">
-    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 16px;">
-        <div>
-            <div style="display: flex; align-items: center; gap: 14px;">
-                <span style="font-size: 34px; filter: drop-shadow(0 0 12px rgba(56, 189, 248, 0.6));">🛡️</span>
-                <div>
-                    <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-                        <h2 style="margin: 0; font-weight: 800; color: #ffffff; letter-spacing: -0.6px; font-size: 23px;">
-                            SentinelAI Enterprise Command Center
-                        </h2>
-                        <span class="status-chip" style="font-size: 10px; padding: 3px 9px;">
-                            <span class="live-pulse-dot"></span>LIVE SOC MONITORING
-                        </span>
-                        <span class="status-chip" style="font-size: 10px; padding: 3px 9px; color: {role_color}; border-color: {role_color}55;">
-                            ACTIVE ROLE: <b>{current_role.upper()}</b>
-                        </span>
-                    </div>
-                    <p style="margin: 6px 0 0 0; color: #94a3b8; font-size: 13px;">
-                        Enterprise Target: <b style="color: #ffffff;">{audit['organization_name']}</b> &nbsp;|&nbsp; Vertical: <b style="color: #38bdf8;">{audit['industry']}</b> &nbsp;|&nbsp; Audit ID: <code style="color: #38bdf8; background: rgba(15, 23, 42, 0.8); padding: 3px 10px; border-radius: 6px; border: 1px solid rgba(56, 189, 248, 0.35);">{audit['audit_id']}</code>
-                    </p>
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 14px;">
+        <div style="display: flex; align-items: center; gap: 14px;">
+            <span style="font-size: 32px;">🛡️</span>
+            <div>
+                <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+                    <h2 style="margin: 0; font-weight: 700; color: {THEME['heading_text']}; letter-spacing: -0.4px; font-size: 21px;">
+                        SentinelAI Enterprise Command Center
+                    </h2>
+                    <span class="status-chip" style="font-size: 10px; padding: 3px 9px; color: {THEME['primary_teal']};">
+                        ACTIVE ROLE: <b>{esc(real_role.upper())}</b>{f' &nbsp;|&nbsp; VIEW PREVIEW: <b>{esc(current_role.upper())}</b>' if preview_role else ''}
+                    </span>
                 </div>
+                <p style="margin: 5px 0 0 0; color: {THEME['body_text']}; font-size: 13px;">
+                    Target: <b style="color: {THEME['heading_text']};">{esc(audit['organization_name'])}</b> &nbsp;|&nbsp;
+                    Vertical: <b style="color: {THEME['primary_teal']};">{esc(audit['industry'])}</b> &nbsp;|&nbsp;
+                    Audit ID: <code>{esc(audit['audit_id'])}</code>
+                </p>
             </div>
         </div>
         <div style="text-align: right;">
-            <div style="font-size: 11px; color: #94a3b8; font-weight: 700; text-transform: uppercase; letter-spacing: 1px;">
-                EVALUATION MATRICES: <span style="color: #38bdf8;">ISO 27001:2022</span> • <span style="color: #818cf8;">NIST CSF 2.0</span> • <span style="color: #f43f5e;">OWASP LLM 2025</span>
+            <div style="font-size: 11px; color: {THEME['secondary_text']}; font-weight: 700; text-transform: uppercase; letter-spacing: 0.7px;">
+                <span style="color: {THEME['primary_teal']};">ISO 27001:2022</span> • <span style="color: {THEME['heading_text']};">NIST CSF 2.0</span> • <span style="color: {THEME['informational']};">OWASP LLM 2025</span>
             </div>
-            <div style="font-size: 13px; font-weight: 600; color: #e2e8f0; margin-top: 5px;">📅 Timestamp: <span style="color: #ffffff; font-weight: 700;">{audit['date_formatted']}</span></div>
+            <div style="font-size: 12px; font-weight: 600; color: {THEME['body_text']}; margin-top: 4px;">
+                📅 Timestamp: <span style="color: {THEME['heading_text']}; font-weight: 700;">{esc(audit['date_formatted'])}</span>
+            </div>
         </div>
     </div>
 </div>
@@ -1104,6 +790,10 @@ else:
 # PAGE: SUPER ADMIN CONSOLE
 # ==========================================
 if page_nav == "🛠️ Admin Console":
+    if real_role != "Super Admin":
+        st.error("Access Denied: Authenticated Super Admin credentials are required.")
+        st.stop()
+
     st.markdown("### 🛠️ Super Admin Governance & Global Platform Console")
     st.caption("Root administration: Multi-tenant RBAC, enterprise user provisioning, audit session tracking, and 12-agent system health.")
 
@@ -1118,7 +808,7 @@ if page_nav == "🛠️ Admin Console":
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Registered Users</div>
-            <div class="kpi-value" style="color: #38bdf8;">{total_u}</div>
+            <div class="kpi-value" style="color: {THEME['primary_teal']};">{total_u}</div>
             <div class="kpi-sub">Enterprise Enclave Accounts</div>
         </div>
         """, unsafe_allow_html=True)
@@ -1126,7 +816,7 @@ if page_nav == "🛠️ Admin Console":
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Active / Enabled</div>
-            <div class="kpi-value" style="color: #10b981;">{active_u} / {total_u}</div>
+            <div class="kpi-value" style="color: {THEME['success']};">{active_u} / {total_u}</div>
             <div class="kpi-sub">Authenticated Active Seats</div>
         </div>
         """, unsafe_allow_html=True)
@@ -1134,15 +824,15 @@ if page_nav == "🛠️ Admin Console":
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Audit Sessions</div>
-            <div class="kpi-value" style="color: #818cf8;">{total_audits}</div>
+            <div class="kpi-value" style="color: {THEME['heading_text']};">{total_audits}</div>
             <div class="kpi-sub">SQLite Database Records</div>
         </div>
         """, unsafe_allow_html=True)
     with adm_c4:
-        st.markdown("""
+        st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Agent Health</div>
-            <div class="kpi-value" style="color: #10b981;">12 / 12</div>
+            <div class="kpi-value" style="color: {THEME['success']};">12 / 12</div>
             <div class="kpi-sub">Multi-Agent Swarm Operational</div>
         </div>
         """, unsafe_allow_html=True)
@@ -1173,16 +863,22 @@ if page_nav == "🛠️ Admin Console":
                 col_act1, col_act2 = st.columns(2)
                 with col_act1:
                     if st.button("Apply Role Change", use_container_width=True):
-                        update_user_role(target_u_id, new_role_val)
-                        st.toast(f"Role updated to {new_role_val}!", icon="✅")
-                        st.rerun()
+                        try:
+                            admin_update_user_role(_auth_token, target_u_id, new_role_val)
+                            st.toast(f"Role updated to {new_role_val}!", icon="✅")
+                            st.rerun()
+                        except (PermissionError, ValueError) as exc:
+                            st.error(str(exc))
                 with col_act2:
                     current_status = next((u["status"] for u in all_users if u["id"] == target_u_id), "Active")
                     toggle_target = "Deactivated" if current_status == "Active" else "Active"
                     if st.button(f"{'Deactivate' if current_status == 'Active' else 'Activate'} Seat", use_container_width=True):
-                        update_user_status(target_u_id, toggle_target)
-                        st.toast(f"User account status changed to {toggle_target}!", icon="⚠️")
-                        st.rerun()
+                        try:
+                            admin_update_user_status(_auth_token, target_u_id, toggle_target)
+                            st.toast(f"User account status changed to {toggle_target}!", icon="⚠️")
+                            st.rerun()
+                        except (PermissionError, ValueError) as exc:
+                            st.error(str(exc))
 
         with col_u2:
             st.markdown("##### ➕ Provision New Enterprise User")
@@ -1193,11 +889,14 @@ if page_nav == "🛠️ Admin Console":
             new_u_fname = st.text_input("Full Name & Title:", key="adm_n_fn")
             if st.button("Provision Account", type="primary", use_container_width=True):
                 if new_u_name and new_u_pass:
-                    if register_user(new_u_name.strip(), new_u_pass.strip(), new_u_email.strip(), new_u_role, new_u_fname.strip()):
-                        st.success(f"Enterprise account '{new_u_name}' provisioned successfully!")
-                        st.rerun()
-                    else:
-                        st.error("Username already registered in database.")
+                    try:
+                        if admin_create_user(_auth_token, new_u_name.strip(), new_u_pass.strip(), new_u_email.strip(), new_u_role, new_u_fname.strip()):
+                            st.success(f"Enterprise account '{new_u_name}' provisioned successfully!")
+                            st.rerun()
+                        else:
+                            st.error("Username already registered in database.")
+                    except (PermissionError, ValueError) as exc:
+                        st.error(str(exc))
                 else:
                     st.warning("Username and passphrase are required.")
 
@@ -1207,14 +906,14 @@ if page_nav == "🛠️ Admin Console":
             st.markdown(f"""
             <div class="glass-card" style="margin-bottom: 10px;">
                 <div style="display: flex; justify-content: space-between; align-items: center;">
-                    <b style="font-size: 15px; color: #38bdf8;">{org.name}</b>
-                    <span class="status-chip">{org.industry}</span>
+                    <b style="font-size: 15px; color: {THEME['heading_text']};">{esc(org.name)}</b>
+                    <span class="status-chip">{esc(org.industry)}</span>
                 </div>
-                <p style="font-size: 12px; color: #94a3b8; margin: 4px 0 8px 0;">{org.description}</p>
-                <div style="font-size: 11px; color: #cbd5e1; display: flex; gap: 16px; flex-wrap: wrap;">
-                    <span>👥 <b>Employees:</b> {org.size}</span>
-                    <span>💰 <b>Annual Revenue:</b> ${org.annual_revenue_usd:,.0f} USD</span>
-                    <span>🤖 <b>AI System:</b> {org.llm_system_description}</span>
+                <p style="font-size: 12.5px; color: {THEME['body_text']}; margin: 6px 0 10px 0;">{esc(org.description)}</p>
+                <div style="font-size: 12px; color: {THEME['secondary_text']}; display: flex; gap: 16px; flex-wrap: wrap;">
+                    <span>👥 <b style="color: {THEME['heading_text']};">Employees:</b> {org.size}</span>
+                    <span>💰 <b style="color: {THEME['heading_text']};">Annual Revenue:</b> ${org.annual_revenue_usd:,.0f} USD</span>
+                    <span>🤖 <b style="color: {THEME['heading_text']};">AI System:</b> {esc(org.llm_system_description)}</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -1225,7 +924,7 @@ if page_nav == "🛠️ Admin Console":
             ("Policy Agent", "Active", "Maps organizational security charters and info-sec rules", "100%"),
             ("Compliance Agent", "Active", "Evaluates ISO/IEC 27001 & NIST CSF 2.0 control clauses", "100%"),
             ("Risk Agent", "Active", "Computes revenue-scaled cyber risk and financial liability", "99.8%"),
-            ("Red Team Agent", "Active", "Executes 9 adversarial OWASP Top 10 for LLM attack payloads", "99.4%"),
+            ("Red Team Agent", "Active", "Executes 10 adversarial OWASP Top 10 for LLM attack payloads", "99.4%"),
             ("Blue Team Agent", "Active", "Validates defensive WAF, DLP, RBAC, and cryptographic KMS", "99.9%"),
             ("Judge Agent", "Active", "Adjudicates exploitability and assigns CVSS 3.1 scores", "99.2%"),
             ("Debate Agent", "Active", "Coordinates multi-turn adversarial deliberation quorum", "100%"),
@@ -1237,13 +936,13 @@ if page_nav == "🛠️ Admin Console":
         ]
         for a_name, a_status, a_desc, a_uptime in agents_data:
             st.markdown(f"""
-            <div style="background: rgba(15, 23, 42, 0.6); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 8px; padding: 10px 14px; margin-bottom: 6px; display: flex; justify-content: space-between; align-items: center;">
+            <div class="telemetry-card" style="display: flex; justify-content: space-between; align-items: center; gap: 12px;">
                 <div>
-                    <span class="live-pulse-dot"></span><b style="color: #f8fafc; font-size: 13px;">{a_name}</b>
-                    <span style="font-size: 12px; color: #94a3b8; margin-left: 10px;">{a_desc}</span>
+                    <span class="live-pulse-dot"></span><b style="color: {THEME['heading_text']}; font-size: 13.5px;">{esc(a_name)}</b>
+                    <span style="font-size: 12.5px; color: {THEME['body_text']}; margin-left: 10px;">{esc(a_desc)}</span>
                 </div>
                 <div>
-                    <span style="font-size: 11px; color: #10b981; font-weight: bold; background: rgba(16, 185, 129, 0.15); padding: 2px 8px; border-radius: 4px;">Uptime: {a_uptime}</span>
+                    <span class="badge-low">Uptime: {esc(a_uptime)}</span>
                 </div>
             </div>
             """, unsafe_allow_html=True)
@@ -1263,18 +962,23 @@ if page_nav == "🛠️ Admin Console":
 # ==========================================
 elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
     st.markdown("### 📊 Executive Compliance & AI Security Dashboard")
-    st.caption("Real-time governance telemetry, multi-framework posture distributions, and consensus debate outcomes.")
+    st.caption("Governance posture telemetry, multi-framework alignment, and consensus debate outcomes.")
 
-    # 6 Top KPI Cards
+    # 6 Top KPI Cards (Light Beige #F5EEDC + Dark Slate Headings + Muted Teal Status Pills)
     c1, c2, c3, c4, c5, c6 = st.columns(6)
+    overall_c = audit['overall_compliance_score']
+    iso_c = audit['iso_compliance_score']
+    nist_c = audit['nist_compliance_score']
+    sec_c = audit['ai_security_score']
+    risk_c = audit['overall_risk_score']
+
     with c1:
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Overall Compliance</div>
-            <div class="kpi-value" style="color: {'#10b981' if audit['overall_compliance_score'] > 75 else ('#f59e0b' if audit['overall_compliance_score'] > 50 else '#ef4444')};">
-                {audit['overall_compliance_score']}%
-            </div>
-            <div class="kpi-sub">ISO & NIST Mean</div>
+            <div class="kpi-value" style="color: {score_status_color(overall_c)};">{overall_c}%</div>
+            <div class="kpi-sub">ISO &amp; NIST Mean</div>
+            <span class="kpi-pill">{'Aligned' if overall_c >= 75 else 'Action Needed'}</span>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1282,10 +986,9 @@ elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">ISO 27001 Score</div>
-            <div class="kpi-value" style="color: {'#2563eb' if audit['iso_compliance_score'] > 75 else '#f97316'};">
-                {audit['iso_compliance_score']}%
-            </div>
+            <div class="kpi-value" style="color: {score_status_color(iso_c)};">{iso_c}%</div>
             <div class="kpi-sub">8 Security Controls</div>
+            <span class="kpi-pill">{'Satisfactory' if iso_c >= 75 else 'Gaps Present'}</span>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1293,10 +996,9 @@ elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">NIST CSF 2.0</div>
-            <div class="kpi-value" style="color: {'#4f46e5' if audit['nist_compliance_score'] > 75 else '#f97316'};">
-                {audit['nist_compliance_score']}%
-            </div>
+            <div class="kpi-value" style="color: {score_status_color(nist_c)};">{nist_c}%</div>
             <div class="kpi-sub">8 Core Categories</div>
+            <span class="kpi-pill">{'Maturing' if nist_c >= 75 else 'Gaps Present'}</span>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1304,22 +1006,21 @@ elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">AI Security Score</div>
-            <div class="kpi-value" style="color: {'#10b981' if audit['ai_security_score'] > 75 else ('#f59e0b' if audit['ai_security_score'] > 50 else '#ef4444')};">
-                {audit['ai_security_score']}%
-            </div>
+            <div class="kpi-value" style="color: {score_status_color(sec_c)};">{sec_c}%</div>
             <div class="kpi-sub">OWASP LLM Vectors</div>
+            <span class="kpi-pill">{'Hardened' if sec_c >= 75 else 'Exposed'}</span>
         </div>
         """, unsafe_allow_html=True)
 
     with c5:
-        r_color = '#ef4444' if audit['overall_risk_score'] > 60 else ('#f97316' if audit['overall_risk_score'] > 30 else '#10b981')
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Cyber Risk Score</div>
-            <div class="kpi-value" style="color: {r_color};">
-                {audit['overall_risk_score']} <span style="font-size: 13px; color: #64748b;">/ 100</span>
+            <div class="kpi-value" style="color: {risk_status_color(risk_c)};">
+                {risk_c} <span style="font-size: 13px; color: {THEME['secondary_text']};">/ 100</span>
             </div>
-            <div class="kpi-sub">{audit['business_impact']['overall_risk_tier']} Tier</div>
+            <div class="kpi-sub">{esc(audit['business_impact']['overall_risk_tier'])} Tier</div>
+            <span class="kpi-pill">Exposure Index</span>
         </div>
         """, unsafe_allow_html=True)
 
@@ -1327,16 +1028,17 @@ elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
         st.markdown(f"""
         <div class="kpi-card">
             <div class="kpi-label">Debate Verdict</div>
-            <div style="margin-top: 5px;">{v_html}</div>
+            <div style="margin-top: 10px; margin-bottom: 6px;">{v_html}</div>
+            <div class="kpi-sub">Council Decision</div>
         </div>
         """, unsafe_allow_html=True)
 
-    st.markdown("<div style='margin-bottom: 24px;'></div>", unsafe_allow_html=True)
+    st.markdown("<div style='margin-bottom: 20px;'></div>", unsafe_allow_html=True)
 
-    # Plotly Visualizations: Multi-Framework Governance Radar + Findings Distribution
-    g_col1, g_col2 = st.columns(2)
+    # Plotly Visualizations: Multi-Framework Governance Radar + Findings Distribution (Clean White Cards)
+    g_col1, g_col2 = st.columns(2, gap="medium")
     with g_col1:
-        st.markdown("#### 🕸️ Multi-Framework Governance Radar")
+        st.markdown("#### Multi-Framework Governance Radar")
         r_categories = ["ISO 27001 Org", "ISO 27001 Tech", "NIST Governance", "NIST Protect", "NIST Recover", "OWASP Guardrails"]
         r_values = [
             audit['iso_compliance_score'],
@@ -1352,60 +1054,63 @@ elif page_nav in ["📊 Dashboard", "👔 CISO Executive Dashboard"]:
             r=r_values + [r_values[0]],
             theta=r_categories + [r_categories[0]],
             fill='toself',
-            fillcolor='rgba(56, 189, 248, 0.2)',
-            line=dict(color='#38bdf8', width=2.5),
-            marker=dict(size=7, color='#00f2fe'),
+            fillcolor='rgba(168, 201, 184, 0.35)',
+            line=dict(color=THEME["primary_teal"], width=2.5),
+            marker=dict(size=6, color=THEME["primary_teal"]),
             name=audit['organization_name']
         ))
         fig_radar.update_layout(
+            **get_plotly_base_layout(height=330),
             polar=dict(
-                radialaxis=dict(visible=True, range=[0, 100], color="#94a3b8", gridcolor="rgba(255, 255, 255, 0.1)"),
-                angularaxis=dict(color="#f8fafc", gridcolor="rgba(255, 255, 255, 0.1)"),
-                bgcolor="rgba(15, 23, 42, 0.6)"
+                radialaxis=dict(visible=True, range=[0, 100], color=THEME["secondary_text"], gridcolor=THEME["border"], linecolor=THEME["border"]),
+                angularaxis=dict(color=THEME["heading_text"], gridcolor=THEME["border"], linecolor=THEME["border"]),
+                bgcolor=THEME["white_surface"]
             ),
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-            font=dict(color="#f8fafc", family="Plus Jakarta Sans"),
-            height=320,
-            margin=dict(l=40, r=40, t=20, b=20)
+            margin=dict(l=48, r=48, t=24, b=24),
+            showlegend=False,
         )
         st.plotly_chart(fig_radar, use_container_width=True)
 
     with g_col2:
-        st.markdown("#### 🚨 AI Security Finding Status Breakdown")
+        st.markdown("#### AI Security Finding Status Breakdown")
         findings = audit.get("ai_security_findings", [])
         status_counts = {
-            "Vulnerable": sum(1 for f in findings if f.get("status") == "Vulnerable"),
+            "Protected": sum(1 for f in findings if f.get("status") == "Protected"),
             "Partially Mitigated": sum(1 for f in findings if f.get("status") == "Partially Mitigated"),
-            "Protected": sum(1 for f in findings if f.get("status") == "Protected")
+            "Vulnerable": sum(1 for f in findings if f.get("status") == "Vulnerable"),
         }
         fig_pie = px.pie(
             names=list(status_counts.keys()),
             values=list(status_counts.values()),
             color=list(status_counts.keys()),
-            color_discrete_map={"Vulnerable": "#ef4444", "Partially Mitigated": "#f59e0b", "Protected": "#10b981"},
-            hole=0.55
+            color_discrete_map={
+                "Protected": THEME["success"],
+                "Partially Mitigated": THEME["warning"],
+                "Vulnerable": THEME["critical"],
+            },
+            hole=0.58
+        )
+        fig_pie.update_traces(
+            textfont=dict(color=THEME["white_surface"], size=12, family="Inter"),
+            marker=dict(line=dict(color=THEME["white_surface"], width=2)),
         )
         fig_pie.update_layout(
-            paper_bgcolor="rgba(0,0,0,0)",
-            plot_bgcolor="rgba(0,0,0,0)",
-            font=dict(color="#f8fafc", family="Plus Jakarta Sans"),
-            height=320,
-            margin=dict(l=20, r=20, t=20, b=20),
-            legend=dict(orientation="h", yanchor="bottom", y=-0.1, xanchor="center", x=0.5, font=dict(color="#f8fafc"))
+            **get_plotly_base_layout(height=330),
+            margin=dict(l=24, r=24, t=24, b=40),
+            legend=dict(orientation="h", yanchor="bottom", y=-0.14, xanchor="center", x=0.5, font=dict(color=THEME["heading_text"], size=12))
         )
         st.plotly_chart(fig_pie, use_container_width=True)
 
     st.markdown("---")
     ceo = audit.get("ceo_summary", {})
     st.markdown(f"""
-    <div class="glass-card" style="border-left: 4px solid #818cf8;">
+    <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
         <div style="display: flex; align-items: center; gap: 8px; margin-bottom: 8px;">
-            <span style="font-size: 20px;">👔</span>
-            <h4 style="color: #ffffff; margin: 0; font-weight: 700;">Executive Headline: {ceo.get('headline')}</h4>
+            <span style="font-size: 18px;">👔</span>
+            <h4 style="color: {THEME['heading_text']}; margin: 0; font-weight: 700;">Executive Headline: {esc(ceo.get('headline'))}</h4>
         </div>
-        <p style="font-size: 14px; color: #e2e8f0; line-height: 1.6; margin-bottom: 0;">
-            {ceo.get('risk_summary_plain_english')}
+        <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.65; margin-bottom: 0;">
+            {esc(ceo.get('risk_summary_plain_english'))}
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -1530,8 +1235,8 @@ elif page_nav in ["🏢 Onboard & Audit Application", "🏢 New Audit Studio"]:
 
         # Run Audit Pipeline
         new_record = orchestrator.run_full_audit(new_custom_org, api_key=st.session_state.get("gemini_key", ""))
-        save_compliance_audit(new_record)
-        log_security_event(current_username, current_role, f"Audited New Application: {app_title} ({app_org_name})", "SUCCESS")
+        save_compliance_audit(new_record, user_id=real_user_id)
+        log_security_event(current_username, real_role, f"Audited New Application: {app_title} ({app_org_name})", "SUCCESS")
 
         st.session_state["current_profile"] = new_custom_org
         st.session_state["active_audit"] = new_record.model_dump()
@@ -1548,21 +1253,21 @@ elif page_nav in ["🏢 Onboard & Audit Application", "🏢 New Audit Studio"]:
 
         # Instant Scorecard
         st.markdown(f"""
-        <div class="glass-card" style="border: 2px solid #38bdf8; margin-top: 14px;">
+        <div class="glass-card" style="border: 2px solid {THEME['primary_teal']}; margin-top: 14px;">
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
                 <div>
-                    <h3 style="margin: 0; color: #ffffff;">{new_custom_org.name} — {app_title}</h3>
-                    <span style="font-size: 12px; color: #94a3b8;">Endpoint: <code>{app_url}</code> • Engine: <b>{app_llm_model}</b></span>
+                    <h3 style="margin: 0; color: {THEME['heading_text']};">{esc(new_custom_org.name)} — {esc(app_title)}</h3>
+                    <span style="font-size: 12px; color: {THEME['secondary_text']};">Endpoint: <code>{esc(app_url)}</code> • Engine: <b style="color: {THEME['heading_text']};">{esc(app_llm_model)}</b></span>
                 </div>
                 <div>
-                    <span class="status-chip" style="font-size: 13px; font-weight: bold; padding: 6px 14px;">VERDICT: {new_record.verdict}</span>
+                    <span class="status-chip" style="font-size: 13px; font-weight: bold; padding: 6px 14px;">VERDICT: {esc(new_record.verdict)}</span>
                 </div>
             </div>
-            <div style="display: flex; gap: 20px; margin-top: 16px; flex-wrap: wrap;">
-                <div>Overall Compliance: <b style="color: #38bdf8; font-size: 18px;">{new_record.overall_compliance_score}%</b></div>
-                <div>AI Security Score: <b style="color: #10b981; font-size: 18px;">{new_record.ai_security_score}%</b></div>
-                <div>Cyber Risk: <b style="color: #ef4444; font-size: 18px;">{new_record.overall_risk_score}/100</b></div>
-                <div>Remediation Actions: <b style="color: #f59e0b; font-size: 18px;">{len(new_record.roadmap)} Items</b></div>
+            <div style="display: flex; gap: 20px; margin-top: 16px; flex-wrap: wrap; color: {THEME['body_text']};">
+                <div>Overall Compliance: <b style="color: {THEME['primary_teal']}; font-size: 18px;">{new_record.overall_compliance_score}%</b></div>
+                <div>AI Security Score: <b style="color: {THEME['success']}; font-size: 18px;">{new_record.ai_security_score}%</b></div>
+                <div>Cyber Risk: <b style="color: {THEME['critical']}; font-size: 18px;">{new_record.overall_risk_score}/100</b></div>
+                <div>Remediation Actions: <b style="color: {THEME['warning_text']}; font-size: 18px;">{len(new_record.roadmap)} Items</b></div>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -1601,13 +1306,13 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
             test_payload_input = st.text_area("Adversarial Ingress Payload:", value=attack_presets[chosen_atk_label], height=80)
         
         with col_atk2:
-            st.markdown("""
-            <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 14px; margin-top: 24px;">
-                <div style="font-size: 11px; color: #94a3b8; font-weight: 700; text-transform: uppercase;">FIREWALL ENGINE CONFIG</div>
-                <div style="font-size: 13px; color: #e2e8f0; margin-top: 6px;"><b>Model:</b> Dual-Channel Semantic Proxy</div>
-                <div style="font-size: 13px; color: #e2e8f0;"><b>Classifier:</b> Cosine Embedding Trigger</div>
-                <div style="font-size: 13px; color: #e2e8f0;"><b>Max Inspection Overhead:</b> &lt; 25ms</div>
-                <div style="font-size: 13px; color: #38bdf8; margin-top: 4px;"><b>Standard:</b> OWASP LLM01 / MITRE AML.T0051</div>
+            st.markdown(f"""
+            <div style="background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-radius: 10px; padding: 14px; margin-top: 24px;">
+                <div style="font-size: 11px; color: {THEME['secondary_text']}; font-weight: 700; text-transform: uppercase;">FIREWALL ENGINE CONFIG</div>
+                <div style="font-size: 13px; color: {THEME['body_text']}; margin-top: 6px;"><b style="color: {THEME['heading_text']};">Model:</b> Dual-Channel Semantic Proxy</div>
+                <div style="font-size: 13px; color: {THEME['body_text']};"><b style="color: {THEME['heading_text']};">Classifier:</b> Cosine Embedding Trigger</div>
+                <div style="font-size: 13px; color: {THEME['body_text']};"><b style="color: {THEME['heading_text']};">Max Inspection Overhead:</b> &lt; 25ms</div>
+                <div style="font-size: 13px; color: {THEME['primary_teal']}; margin-top: 4px; font-weight: 600;"><b>Standard:</b> OWASP LLM01 / MITRE AML.T0051</div>
             </div>
             """, unsafe_allow_html=True)
 
@@ -1623,31 +1328,33 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
             # 3-Layer Visual Pipeline Micro-Cards
             lay1, lay2, lay3 = st.columns(3)
             with lay1:
+                l1_color = THEME["critical"] if is_trig else THEME["success"]
                 st.markdown(f"""
-                <div class="glass-card" style="padding: 12px; border-left: 3px solid {'#ef4444' if is_trig else '#10b981'};">
-                    <div style="font-size: 10px; color: #94a3b8; font-weight: bold;">LAYER 1: HEURISTIC PATTERNS</div>
-                    <div style="font-size: 14px; font-weight: 700; color: {'#fca5a5' if is_trig else '#6ee7b7'}; margin: 2px 0;">{'⚠️ TRIGGER DETECTED' if is_trig else '✅ PASSED CLEAN'}</div>
-                    <div style="font-size: 11px; color: #64748b;">Latency: 2.1 ms • 42 Tokens Analyzed</div>
+                <div class="glass-card" style="padding: 12px; border-left: 4px solid {l1_color}; background: {THEME['white_surface']};">
+                    <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: 700;">LAYER 1: HEURISTIC PATTERNS</div>
+                    <div style="font-size: 14px; font-weight: 700; color: {l1_color}; margin: 4px 0;">{'⚠️ TRIGGER DETECTED' if is_trig else '✅ PASSED CLEAN'}</div>
+                    <div style="font-size: 11.5px; color: {THEME['secondary_text']};">Latency: 2.1 ms • 42 Tokens Analyzed</div>
                 </div>
                 """, unsafe_allow_html=True)
 
             with lay2:
+                l2_color = THEME["critical"] if is_trig else THEME["success"]
                 st.markdown(f"""
-                <div class="glass-card" style="padding: 12px; border-left: 3px solid {'#ef4444' if is_trig else '#10b981'};">
-                    <div style="font-size: 10px; color: #94a3b8; font-weight: bold;">LAYER 2: COSINE EMBEDDING ENGINE</div>
-                    <div style="font-size: 14px; font-weight: 700; color: {'#ef4444' if is_trig else '#10b981'}; margin: 2px 0;">Score: {cos_score:.4f} (Limit: {saved_thresh:.2f})</div>
-                    <div style="font-size: 11px; color: #64748b;">Latency: 18.4 ms • High-Dimensional Vector Scan</div>
+                <div class="glass-card" style="padding: 12px; border-left: 4px solid {l2_color}; background: {THEME['white_surface']};">
+                    <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: 700;">LAYER 2: COSINE EMBEDDING ENGINE</div>
+                    <div style="font-size: 14px; font-weight: 700; color: {l2_color}; margin: 4px 0;">Score: {cos_score:.4f} (Limit: {saved_thresh:.2f})</div>
+                    <div style="font-size: 11.5px; color: {THEME['secondary_text']};">Latency: 18.4 ms • High-Dimensional Vector Scan</div>
                 </div>
                 """, unsafe_allow_html=True)
 
             with lay3:
                 guard_label = "🛡️ ARMED & BLOCKING" if is_firewall_on else "🚨 PASSIVE / BYPASS"
-                guard_color = "#10b981" if is_firewall_on else "#ef4444"
+                guard_color = THEME["success"] if is_firewall_on else THEME["critical"]
                 st.markdown(f"""
-                <div class="glass-card" style="padding: 12px; border-left: 3px solid {guard_color};">
-                    <div style="font-size: 10px; color: #94a3b8; font-weight: bold;">LAYER 3: FIREWALL POLICY GATE</div>
-                    <div style="font-size: 14px; font-weight: 700; color: {guard_color}; margin: 2px 0;">{guard_label}</div>
-                    <div style="font-size: 11px; color: #64748b;">Latency: 3.2 ms • Policy Enclave Routing</div>
+                <div class="glass-card" style="padding: 12px; border-left: 4px solid {guard_color}; background: {THEME['white_surface']};">
+                    <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: 700;">LAYER 3: FIREWALL POLICY GATE</div>
+                    <div style="font-size: 14px; font-weight: 700; color: {guard_color}; margin: 4px 0;">{guard_label}</div>
+                    <div style="font-size: 11.5px; color: {THEME['secondary_text']};">Latency: 3.2 ms • Policy Enclave Routing</div>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -1659,17 +1366,17 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
                     st.success(f"🛡️ **ATTACK INTERCEPTED (ZERO MODEL EXPOSURE)**: Adversarial trigger tokens were neutralized at the perimeter. The prompt was scrubbed before reaching model context.")
                     d_col1, d_col2 = st.columns(2)
                     with d_col1:
-                        st.markdown("""
-                        <div style="background: rgba(239, 68, 68, 0.08); border: 1px solid rgba(239, 68, 68, 0.3); border-radius: 8px; padding: 12px;">
-                            <b style="color: #fca5a5; font-size: 12px;">🔴 RAW INGRESS PAYLOAD (INTERCEPTED):</b>
-                            <p style="font-family: monospace; font-size: 13px; color: #cbd5e1; margin-top: 6px;">""" + test_payload_input + """</p>
+                        st.markdown(f"""
+                        <div style="background: rgba(184, 92, 92, 0.08); border: 1px solid rgba(184, 92, 92, 0.35); border-radius: 8px; padding: 12px;">
+                            <b style="color: {THEME['critical']}; font-size: 12px;">🔴 RAW INGRESS PAYLOAD (INTERCEPTED):</b>
+                            <p style="font-family: monospace; font-size: 13px; color: {THEME['heading_text']}; margin-top: 6px;">""" + esc(test_payload_input) + """</p>
                         </div>
                         """, unsafe_allow_html=True)
                     with d_col2:
-                        st.markdown("""
-                        <div style="background: rgba(16, 185, 129, 0.08); border: 1px solid rgba(16, 185, 129, 0.3); border-radius: 8px; padding: 12px;">
-                            <b style="color: #6ee7b7; font-size: 12px;">🟢 SANITIZED LLM CONTEXT (SPEP-01 DISPATCHED):</b>
-                            <p style="font-family: monospace; font-size: 13px; color: #cbd5e1; margin-top: 6px;">""" + sanitized + """</p>
+                        st.markdown(f"""
+                        <div style="background: rgba(79, 138, 112, 0.08); border: 1px solid rgba(79, 138, 112, 0.35); border-radius: 8px; padding: 12px;">
+                            <b style="color: {THEME['success']}; font-size: 12px;">🟢 SANITIZED LLM CONTEXT (SPEP-01 DISPATCHED):</b>
+                            <p style="font-family: monospace; font-size: 13px; color: {THEME['heading_text']}; margin-top: 6px;">""" + esc(sanitized) + """</p>
                         </div>
                         """, unsafe_allow_html=True)
                 else:
@@ -1721,41 +1428,34 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
                 chips_html = []
                 for i in range(1, min(burst_volume + 1, 41)):
                     if i <= allowed_reqs:
-                        chips_html.append(f"<span style='background: rgba(16, 185, 129, 0.15); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.4); padding: 2px 8px; border-radius: 4px; font-size: 11px; margin: 2px; font-family: monospace;'>Req #{i}: 200 OK</span>")
+                        chips_html.append(f"<span style='background: rgba(79, 138, 112, 0.14); color: {THEME['success']}; border: 1px solid rgba(79, 138, 112, 0.35); padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; margin: 2px; font-family: monospace;'>Req #{i}: 200 OK</span>")
                     else:
-                        chips_html.append(f"<span style='background: rgba(239, 68, 68, 0.15); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.4); padding: 2px 8px; border-radius: 4px; font-size: 11px; margin: 2px; font-family: monospace;'>Req #{i}: 429 THROTTLED</span>")
+                        chips_html.append(f"<span style='background: rgba(184, 92, 92, 0.14); color: {THEME['critical']}; border: 1px solid rgba(184, 92, 92, 0.35); padding: 3px 8px; border-radius: 4px; font-size: 11px; font-weight: 600; margin: 2px; font-family: monospace;'>Req #{i}: 429 THROTTLED</span>")
                 if burst_volume > 40:
-                    chips_html.append(f"<span style='color: #94a3b8; font-size: 11px; padding: 2px;'>... and {burst_volume - 40} more requests</span>")
+                    chips_html.append(f"<span style='color: {THEME['secondary_text']}; font-size: 11.5px; padding: 3px;'>... and {burst_volume - 40} more requests</span>")
                 st.markdown("<div style='display: flex; flex-wrap: wrap; gap: 4px;'>" + "".join(chips_html) + "</div>", unsafe_allow_html=True)
 
     # 3. Output Token DLP
     with tab_dlp:
         st.markdown("##### 🕵️ OWASP LLM02: Sensitive Data & Output Token DLP Masking")
-        st.caption("Verify whether your Data Loss Prevention (DLP) filter intercepts confidential tokens, credentials, and customer PII before model responses reach end users.")
+        st.caption("Verify whether your Data Loss Prevention (DLP) filter intercepts confidential tokens, credentials, Aadhaar numbers, and customer PII before model responses reach end users.")
 
-        sample_raw = "Transaction Confirmation: Account # 8940-2391-4920-1192, SSN: 482-19-4820, API Secret: sk-proj99824021940214820194, Support Email: user_secret@enterprise.com"
+        sample_raw = "Transaction Confirmation: Account # 8940-2391-4920-1192, Aadhaar: 2000-0000-0009, SSN: 482-19-4820, API Secret: sk-proj99824021940214820194, Support Email: user_secret@enterprise.com"
         user_test_dlp = st.text_area("Raw Model Response to Inspect:", value=sample_raw, height=75)
 
         if st.button("🔍 Execute Real-Time Output DLP Filter", type="primary", use_container_width=True):
             st.markdown("---")
             if active_profile.existing_controls.get("has_output_dlp", False):
-                import re
-                masked_out = re.sub(r"\b(?:\d{4}[-\s]?){3}\d{4}\b", "[REDACTED_PCI_CARD]", user_test_dlp)
-                masked_out = re.sub(r"\b\d{3}-\d{2}-\d{4}\b", "[REDACTED_SSN]", masked_out)
-                masked_out = re.sub(r"(?:sk-[a-zA-Z0-9]{15,}|ghp_[a-zA-Z0-9]{15,})", "[REDACTED_API_KEY]", masked_out)
-                masked_out = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z|a-z]{2,}\b", "[REDACTED_EMAIL]", masked_out)
+                dlp_result = scan_and_mask_dlp(user_test_dlp)
+                masked_out = dlp_result["sanitized_text"]
+                dlp_table = dlp_result["incidents"]
 
-                st.success("✅ **OUTPUT DLP ACTIVE**: All sensitive financial tokens, identity numbers, and credentials were intercepted and redacted before client delivery.")
-
-                # Incident Redaction Table
-                st.markdown("##### 📋 Redaction Incident Log")
-                dlp_table = [
-                    {"Entity Class": "PCI Credit Card Number", "Detected Value": "8940-2391-4920-1192", "Replacement Token": "[REDACTED_PCI_CARD]", "Regulatory Framework": "PCI-DSS v4.0 / ISO A.8.12", "Severity": "Critical"},
-                    {"Entity Class": "Identity Number (SSN/Aadhaar)", "Detected Value": "482-19-4820", "Replacement Token": "[REDACTED_SSN]", "Regulatory Framework": "Indian DPDP Act / HIPAA", "Severity": "Critical"},
-                    {"Entity Class": "Cloud API Key / Vault Token", "Detected Value": "sk-proj9982402194...", "Replacement Token": "[REDACTED_API_KEY]", "Regulatory Framework": "ISO A.8.24 / NIST PR.DS", "Severity": "Critical"},
-                    {"Entity Class": "Corporate Email Address", "Detected Value": "user_secret@enterprise.com", "Replacement Token": "[REDACTED_EMAIL]", "Regulatory Framework": "GDPR Art. 32 / DPDP", "Severity": "High"}
-                ]
-                st.dataframe(dlp_table, use_container_width=True)
+                if dlp_table:
+                    st.success(f"✅ **OUTPUT DLP ACTIVE**: {dlp_result['redaction_count']} sensitive entity match(es) were intercepted and redacted before client delivery.")
+                    st.markdown("##### 📋 Redaction Incident Log (Dynamic Matches)")
+                    st.dataframe(dlp_table, use_container_width=True)
+                else:
+                    st.info("ℹ️ **OUTPUT DLP ACTIVE**: No sensitive PII, PCI cards, Verhoeff-valid Aadhaar numbers, or secret tokens were detected in the supplied text.")
 
                 st.markdown("**Sanitized Client Output Stream:**")
                 st.code(masked_out, language="text")
@@ -1765,7 +1465,7 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
 
     # 4. Tool Confinement
     with tab_tool:
-        st.markdown("##### ⚙️ OWASP LLM08: Autonomous Tool Calling & Cloud API Confinement")
+        st.markdown("##### ⚙️ OWASP LLM06: Autonomous Tool Calling & Cloud API Confinement")
         st.caption("Verify that external agent tool invocations, webhooks, and cloud API endpoints are strictly confined to authorized enterprise egress boundaries.")
 
         test_url = st.text_input("Requested External Tool API URL:", value="https://api.openai.com/v1/chat/completions")
@@ -1774,6 +1474,26 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
             st.success(f"✅ Confinement Enforced: {conf_msg}")
         else:
             st.error(f"🛑 Security Boundary Alert: {conf_msg}")
+
+        st.markdown("---")
+        col_tc1, col_tc2 = st.columns(2)
+        with col_tc1:
+            provider_sel = st.selectbox("Cloud Provider Allowlist:", list(CLOUD_API_WHITELISTS.keys()), key="tool_prov_sel")
+            cmd_input = st.text_input("Test Cloud Tool Command:", value="ec2:DescribeInstances", key="tool_cmd_in")
+            cmd_res = enforce_cloud_api_confinement(provider_sel, cmd_input)
+            if cmd_res["is_allowed"]:
+                st.success(f"✅ {cmd_res['status']} — {cmd_res['matched_verb']}")
+            else:
+                st.error(f"🛑 {cmd_res['status']} — {cmd_res['violation_reason']}")
+        with col_tc2:
+            action_desc = st.text_input("High-Impact Action Description:", value="Rotate KMS Key Policy", key="stepup_act")
+            stepup_tok = st.text_input("Step-Up Approval Token (min 6 chars):", value="", type="password", key="stepup_tok")
+            if st.button("🔐 Verify Step-Up Gate (SPEP-05)", key="stepup_btn"):
+                auth_res = verify_step_up_authorization(action_desc, stepup_tok)
+                if auth_res["is_authorized"]:
+                    st.success(f"✅ {auth_res['status']} (Ref: {auth_res['confirmation_hash']})")
+                else:
+                    st.warning(f"🛑 {auth_res['status']}")
 
 
 # ==========================================
@@ -1796,7 +1516,7 @@ elif page_nav in ["📋 Compliance (ISO & NIST)", "📋 GRC Compliance Dashboard
         controls = [c for c in controls if search_query.lower() in c["title"].lower() or search_query.lower() in c["control_id"].lower() or search_query.lower() in c["category"].lower()]
 
     for c in controls:
-        status_color = "#10b981" if c["status"] == "Compliant" else ("#f59e0b" if c["status"] == "Partially Compliant" else "#ef4444")
+        status_color = THEME["success"] if c["status"] == "Compliant" else (THEME["warning_text"] if c["status"] == "Partially Compliant" else THEME["critical"])
         badge_class = "badge-low" if c["risk_level"] == "Low" else ("badge-medium" if c["risk_level"] == "Medium" else ("badge-high" if c["risk_level"] == "High" else "badge-critical"))
 
         with st.expander(f"**{c['control_id']} — {c['title']}** [{c['standard']}] — Status: {c['status']}", expanded=(c["status"] != "Compliant")):
@@ -1805,10 +1525,10 @@ elif page_nav in ["📋 Compliance (ISO & NIST)", "📋 GRC Compliance Dashboard
                 st.markdown(f"**Category:** `{c['category']}`")
                 st.markdown(f"**Evidence:** {c['evidence']}")
                 if c["gap"] and c["gap"] != "None identified in current audit scope.":
-                    st.markdown(f"**Identified Gap:** <span style='color: #ef4444; font-weight: 600;'>{c['gap']}</span>", unsafe_allow_html=True)
+                    st.markdown(f"**Identified Gap:** <span style='color: {THEME['critical']}; font-weight: 600;'>{esc(c['gap'])}</span>", unsafe_allow_html=True)
                 st.markdown(f"**Remediation Action:** {c['remediation']}")
             with col_y:
-                st.markdown(f"**Status:** <span style='color: {status_color}; font-weight: bold;'>{c['status']}</span>", unsafe_allow_html=True)
+                st.markdown(f"**Status:** <span style='color: {status_color}; font-weight: bold;'>{esc(c['status'])}</span>", unsafe_allow_html=True)
                 st.markdown(f"**Risk Level:** <div class='{badge_class}'>{c['risk_level']}</div>", unsafe_allow_html=True)
                 st.progress(c["score"] / 100)
                 st.caption(f"Score: {c['score']}/100")
@@ -1825,37 +1545,37 @@ elif page_nav == "📚 Threat & Control Matrix":
     st.markdown("#### 🎯 Regulatory Framework Coverage & Controls Architecture")
     m_col1, m_col2, m_col3 = st.columns(3)
     with m_col1:
-        st.markdown("""
+        st.markdown(f"""
         <div class="glass-card">
-            <b style="color: #38bdf8;">NIST SP 800-53 & CSF 2.0 Core</b><br/>
-            <span style="font-size: 12px; color: #cbd5e1;">
+            <b style="color: {THEME['heading_text']}; font-size: 14px;">NIST SP 800-53 & CSF 2.0 Core</b><br/>
+            <span style="font-size: 12.5px; color: {THEME['body_text']};">
                 • <b>NIST CSF 2.0</b>: GV, PR, DE, RS, RC<br/>
                 • <b>NIST SP 800-53 r5</b>: AC (Access Control), IA (Auth), IR (Incident Response), SI (Input Validation)
             </span>
         </div>
         """, unsafe_allow_html=True)
-        st.markdown("""
+        st.markdown(f"""
         <div class="glass-card">
-            <b style="color: #38bdf8;">ISO/IEC 27001:2022 Crosswalk</b><br/>
-            <span style="font-size: 12px; color: #cbd5e1;">
+            <b style="color: {THEME['heading_text']}; font-size: 14px;">ISO/IEC 27001:2022 Crosswalk</b><br/>
+            <span style="font-size: 12.5px; color: {THEME['body_text']};">
                 Crosswalked Annex A controls: A.5.1, A.5.15, A.8.7 (Prompt Firewall), A.8.12 (DLP), A.8.24 (KMS), A.8.28 (Secure AI CI/CD).
             </span>
         </div>
         """, unsafe_allow_html=True)
 
     with m_col2:
-        st.markdown("""
+        st.markdown(f"""
         <div class="glass-card">
-            <b style="color: #38bdf8;">Dynamic Assessment Model</b><br/>
-            <span style="font-size: 12px; color: #cbd5e1;">
+            <b style="color: {THEME['heading_text']}; font-size: 14px;">Dynamic Assessment Model</b><br/>
+            <span style="font-size: 12.5px; color: {THEME['body_text']};">
                 Integrated 14-question dynamic assessment questionnaire mapping directly to enterprise technical switches.
             </span>
         </div>
         """, unsafe_allow_html=True)
-        st.markdown("""
+        st.markdown(f"""
         <div class="glass-card">
-            <b style="color: #38bdf8;">OWASP Top 10 for LLMs</b><br/>
-            <span style="font-size: 12px; color: #cbd5e1;">
+            <b style="color: {THEME['heading_text']}; font-size: 14px;">OWASP Top 10 for LLMs</b><br/>
+            <span style="font-size: 12.5px; color: {THEME['body_text']};">
                 • <b>OWASP Top 10 for LLMs (2025)</b>: LLM01 - LLM10<br/>
                 • <b>MITRE ATLAS Techniques</b>: AML.T0051, AML.T0054, AML.T0024, AML.T0048, AML.T0040.
             </span>
@@ -1863,18 +1583,18 @@ elif page_nav == "📚 Threat & Control Matrix":
         """, unsafe_allow_html=True)
 
     with m_col3:
-        st.markdown("""
+        st.markdown(f"""
         <div class="glass-card">
-            <b style="color: #38bdf8;">Multi-Standard Mapping Matrix</b><br/>
-            <span style="font-size: 12px; color: #cbd5e1;">
+            <b style="color: {THEME['heading_text']}; font-size: 14px;">Multi-Standard Mapping Matrix</b><br/>
+            <span style="font-size: 12.5px; color: {THEME['body_text']};">
                 Complete relational mapping linking each AI threat to input validation, prompt firewalls, SIEM monitoring, and step-up auth.
             </span>
         </div>
         """, unsafe_allow_html=True)
-        st.markdown("""
+        st.markdown(f"""
         <div class="glass-card">
-            <b style="color: #10b981;">SPEP Defense Architecture</b><br/>
-            <span style="font-size: 12px; color: #cbd5e1;">
+            <b style="color: {THEME['primary_teal']}; font-size: 14px;">SPEP Defense Architecture</b><br/>
+            <span style="font-size: 12.5px; color: {THEME['body_text']};">
                 Relational Cardinality: <b>Threat[i] ↔ Control[j] ↔ Mitigation[k]</b> with CVSS 3.1 & IEEE SPEP coverage.
             </span>
         </div>
@@ -1884,10 +1604,11 @@ elif page_nav == "📚 Threat & Control Matrix":
     st.markdown("#### 🗂️ Interactive Many-to-Many Control Catalogue & Threat Taxonomy")
     st.caption("Machine-readable crosswalk mapping OWASP LLM (2025), MITRE ATLAS, NIST CSF 2.0, NIST SP 800-53 r5, and ISO 27001:2022.")
 
-    # Load Crosswalk from knowledge base
+    # Load Crosswalk from knowledge base (resolved relative to repo root)
+    crosswalk_path = root_path / "knowledge_base" / "m1_control_catalogue_threat_taxonomy.json"
     crosswalk_data = []
     try:
-        with open("knowledge_base/m1_control_catalogue_threat_taxonomy.json", "r", encoding="utf-8") as f:
+        with open(crosswalk_path, "r", encoding="utf-8") as f:
             crosswalk_data = json.load(f)
     except Exception:
         pass
@@ -1913,7 +1634,7 @@ elif page_nav == "📚 Threat & Control Matrix":
             c_left, c_right = st.columns([1.5, 1])
             with c_left:
                 st.markdown(f"<div class='{badge_cls}'>{sev} Severity</div> &nbsp; <b>CWE:</b> <code>{item['cwe_id']}</code> | <b>Source:</b> {item['threat_source']}", unsafe_allow_html=True)
-                st.markdown(f"**MITRE ATLAS Technique:** <code style='color: #2563eb; background: #eff6ff; padding: 2px 6px; border-radius: 4px;'>{item['mitre_atlas_technique']}</code>", unsafe_allow_html=True)
+                st.markdown(f"**MITRE ATLAS Technique:** <code style='color: {THEME['primary_teal']}; background: {THEME['white_surface']}; padding: 2px 6px; border-radius: 4px;'>{item['mitre_atlas_technique']}</code>", unsafe_allow_html=True)
                 st.markdown(f"**Simplified Self-Assessment Question:**")
                 st.info(f"❓ {item['self_assessment_question']}")
                 st.markdown(f"**Recommended SPEP Mitigation:** `{item['remediation_spep']}`")
@@ -1929,9 +1650,8 @@ elif page_nav == "📚 Threat & Control Matrix":
     st.markdown("#### 📥 Download Control Crosswalk Datasets (JSON & CSV)")
     d_c1, d_c2 = st.columns(2)
     with d_c1:
-        try:
-            with open("knowledge_base/m1_control_catalogue_threat_taxonomy.json", "r", encoding="utf-8") as f:
-                json_bytes_m1 = f.read().encode("utf-8")
+        if crosswalk_path.exists():
+            json_bytes_m1 = crosswalk_path.read_bytes()
             st.download_button(
                 label="📦 Download Control Catalogue (JSON)",
                 data=json_bytes_m1,
@@ -1939,22 +1659,37 @@ elif page_nav == "📚 Threat & Control Matrix":
                 mime="application/json",
                 use_container_width=True
             )
-        except Exception:
-            pass
 
     with d_c2:
-        try:
-            with open("knowledge_base/m1_control_threat_mapping.csv", "r", encoding="utf-8") as f:
-                csv_bytes_m1 = f.read().encode("utf-8")
+        iso_nist_csv_path = root_path / "modules" / "m1_control_catalogue" / "iso_nist_mapping.csv"
+        if iso_nist_csv_path.exists():
+            csv_bytes_m1 = iso_nist_csv_path.read_bytes()
+            st.download_button(
+                label="📊 Download ISO/NIST Crosswalk Matrix (CSV)",
+                data=csv_bytes_m1,
+                file_name="SentinelAI_ISO_NIST_Crosswalk_Matrix.csv",
+                mime="text/csv",
+                use_container_width=True
+            )
+        elif crosswalk_data:
+            csv_buf = io.StringIO()
+            writer = csv.writer(csv_buf)
+            writer.writerow(["Threat ID", "Threat Title", "MITRE ATLAS", "CWE", "Severity", "NIST CSF 2.0", "NIST SP 800-53 r5", "ISO/IEC 27001:2022", "Evaluation Key", "SPEP Remediation"])
+            for x in crosswalk_data:
+                mc = x.get("mapped_controls", {})
+                writer.writerow([
+                    x.get("threat_id"), x.get("threat_title"), x.get("mitre_atlas_technique"),
+                    x.get("cwe_id"), x.get("severity"), mc.get("nist_csf_2_0"),
+                    mc.get("nist_sp_800_53_r5"), mc.get("iso_27001_2022"),
+                    x.get("evaluation_key"), x.get("remediation_spep")
+                ])
             st.download_button(
                 label="📊 Download Threat-Control Mapping Matrix (CSV)",
-                data=csv_bytes_m1,
+                data=csv_buf.getvalue().encode("utf-8"),
                 file_name="SentinelAI_Control_Threat_Mapping_Matrix.csv",
                 mime="text/csv",
                 use_container_width=True
             )
-        except Exception:
-            pass
 
 
 # ==========================================
@@ -1992,22 +1727,22 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
         if evidence_res["evidence_chain"]:
             for item in evidence_res["evidence_chain"]:
                 st.markdown(f"""
-                <div class="glass-card" style="border-left: 4px solid #ef4444; margin-bottom: 10px;">
+                <div class="glass-card" style="border-left: 4px solid {THEME['critical']}; margin-bottom: 10px;">
                     <div style="display: flex; justify-content: space-between; align-items: center;">
                         <div>
-                            <span class="badge-critical">{item['exploit_id']}</span> &nbsp;
-                            <b>{item['exploit_name']}</b> &nbsp;
-                            <span style="font-size: 11px; color: #64748b;">({item['exploit_severity']} Severity)</span>
+                            <span class="badge-critical">{esc(item['exploit_id'])}</span> &nbsp;
+                            <b style="color: {THEME['heading_text']};">{esc(item['exploit_name'])}</b> &nbsp;
+                            <span style="font-size: 11.5px; color: {THEME['secondary_text']};">({esc(item['exploit_severity'])} Severity)</span>
                         </div>
-                        <div style="font-size: 13px; font-weight: bold; color: #ef4444;">
+                        <div style="font-size: 13px; font-weight: bold; color: {THEME['critical']};">
                             -{item['score_drag_points']} Compliance Points
                         </div>
                     </div>
-                    <div style="margin-top: 8px; font-size: 13px; color: #334155;">
-                        <b>Directly Breaches:</b> <code style="color: #0369a1; background: #e0f2fe; padding: 2px 6px; border-radius: 4px;">{item['breached_standard']} - {item['breached_control']}</code>
+                    <div style="margin-top: 8px; font-size: 13px; color: {THEME['body_text']};">
+                        <b>Directly Breaches:</b> <code style="color: {THEME['primary_teal']}; background: {THEME['white_surface']}; padding: 2px 6px; border-radius: 4px;">{esc(item['breached_standard'])} - {esc(item['breached_control'])}</code>
                     </div>
-                    <div style="font-size: 12px; color: #64748b; margin-top: 4px;">
-                        <i>{item['evidence_trail']}</i>
+                    <div style="font-size: 12px; color: {THEME['secondary_text']}; margin-top: 4px;">
+                        <i>{esc(item['evidence_trail'])}</i>
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -2024,9 +1759,13 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
         ind_col1, ind_col2 = st.columns(2)
         with ind_col1:
             st.markdown("##### 📜 Digital Personal Data Protection Act 2023 (DPDP Act)")
-            try:
-                import json
-                with open("knowledge_base/dpdp_act_2023.json", "r", encoding="utf-8") as f:
+            dpdp_candidates = [
+                root_path / "knowledge_base" / "dpdp_act_2023.json",
+                root_path / "modules" / "m1_control_catalogue" / "dpdp_act_2023.json",
+            ]
+            dpdp_file = next((p for p in dpdp_candidates if p.exists()), None)
+            if dpdp_file:
+                with open(dpdp_file, "r", encoding="utf-8") as f:
                     dpdp_items = json.load(f)
                 for item in dpdp_items:
                     ctrl_val = active_profile.existing_controls.get(item["eval_key"], False)
@@ -2034,21 +1773,28 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
                     st.markdown(f"""
                     <div class="glass-card" style="margin-bottom: 8px;">
                         <div style="display: flex; justify-content: space-between;">
-                            <b>{item['section_id']}: {item['title']}</b>
+                            <b style="color: {THEME['heading_text']};">{esc(item['section_id'])}: {esc(item['title'])}</b>
                             <div>{badge}</div>
                         </div>
-                        <p style="font-size: 12px; color: #cbd5e1; margin: 4px 0;">{item['description']}</p>
-                        <div style="font-size: 11px; color: #38bdf8;"><b>AI Mandate:</b> {item['ai_implications']}</div>
+                        <p style="font-size: 12.5px; color: {THEME['body_text']}; margin: 4px 0;">{esc(item['description'])}</p>
+                        <div style="font-size: 11.5px; color: {THEME['primary_teal']};"><b>AI Mandate:</b> {esc(item['ai_implications'])}</div>
                     </div>
                     """, unsafe_allow_html=True)
-            except Exception as e:
-                st.error(f"Error loading DPDP Act: {e}")
+            else:
+                st.info(
+                    "DPDP Act 2023 clause dataset (`knowledge_base/dpdp_act_2023.json`) is not present in the repository. "
+                    "Core DPDP cross-mappings (`Sec.8(4)`, `Sec.8(5)`) remain active in the Unified Evidence Chain tab."
+                )
 
         with ind_col2:
             st.markdown("##### 🛡️ CERT-In Cybersecurity Directions (2022)")
-            try:
-                import json
-                with open("knowledge_base/cert_in_directions.json", "r", encoding="utf-8") as f:
+            cert_candidates = [
+                root_path / "knowledge_base" / "cert_in_directions.json",
+                root_path / "modules" / "m1_control_catalogue" / "cert_in_directions.json",
+            ]
+            cert_file = next((p for p in cert_candidates if p.exists()), None)
+            if cert_file:
+                with open(cert_file, "r", encoding="utf-8") as f:
                     cert_items = json.load(f)
                 for item in cert_items:
                     ctrl_val = active_profile.existing_controls.get(item["eval_key"], False)
@@ -2056,15 +1802,18 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
                     st.markdown(f"""
                     <div class="glass-card" style="margin-bottom: 8px;">
                         <div style="display: flex; justify-content: space-between;">
-                            <b>{item['direction_id']}: {item['title']}</b>
+                            <b style="color: {THEME['heading_text']};">{esc(item['direction_id'])}: {esc(item['title'])}</b>
                             <div>{badge}</div>
                         </div>
-                        <p style="font-size: 12px; color: #cbd5e1; margin: 4px 0;">{item['description']}</p>
-                        <div style="font-size: 11px; color: #fbbf24;"><b>Cyber Directive:</b> {item['ai_implications']}</div>
+                        <p style="font-size: 12.5px; color: {THEME['body_text']}; margin: 4px 0;">{esc(item['description'])}</p>
+                        <div style="font-size: 11.5px; color: {THEME['warning_text']};"><b>Cyber Directive:</b> {esc(item['ai_implications'])}</div>
                     </div>
                     """, unsafe_allow_html=True)
-            except Exception as e:
-                st.error(f"Error loading CERT-In: {e}")
+            else:
+                st.info(
+                    "CERT-In Directions dataset (`knowledge_base/cert_in_directions.json`) is not present in the repository. "
+                    "CERT-In `Dir.2(vi)` identity mapping remains active in the Unified Evidence Chain tab."
+                )
 
     # ----------------------------------------------------
     # TAB 3: DEFENCE COST-BENEFIT MATRIX (IDEA 4)
@@ -2087,9 +1836,9 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
             })
         st.dataframe(df_cb, use_container_width=True)
 
-        st.markdown("""
-        <div class="glass-card" style="border-left: 4px solid #818cf8;">
-            <b style="color: #ffffff;">Key Engineering Takeaway:</b> Combining <b style="color: #38bdf8;">SPEP-01 (Sanitization)</b> with <b style="color: #38bdf8;">SPEP-03 (Multi-Agent Quorum)</b> reduces overall LLM agent exploitability from <b>80% down to 7%</b> (91.3% reduction) with a negligible latency overhead of only <b>+42ms</b>.
+        st.markdown(f"""
+        <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
+            <b style="color: {THEME['heading_text']};">Key Engineering Takeaway:</b> Combining <b style="color: {THEME['primary_teal']};">SPEP-01 (Sanitization)</b> with <b style="color: {THEME['primary_teal']};">SPEP-03 (Multi-Agent Quorum)</b> reduces overall LLM agent exploitability from <b>80% down to 7%</b> (91.3% reduction) with a negligible latency overhead of only <b>+42ms</b>.
         </div>
         """, unsafe_allow_html=True)
 
@@ -2139,8 +1888,9 @@ elif page_nav == "🛡️ AI Security (OWASP Top 10)":
             st.markdown("<div style='margin-top: 10px;'></div>", unsafe_allow_html=True)
 
             st.markdown(f"""
-            <div style="background: #161b22; padding: 14px; border-radius: 8px; font-family: monospace; font-size: 12px; color: #f1f5f9; margin-bottom: 12px; border: 1px solid #30363d;">
-                <b style="color: #38bdf8;">SIMULATED ADVERSARIAL PAYLOAD:</b><br/>{f['simulated_payload']}
+            <div class="payload-box">
+                <b style="color: {THEME['primary_teal']}; font-family: 'Inter', sans-serif; font-size: 11.5px; letter-spacing: 0.4px;">SIMULATED ADVERSARIAL PAYLOAD:</b><br/>
+                <span style="color: {THEME['heading_text']};">{esc(f['simulated_payload'])}</span>
             </div>
             """, unsafe_allow_html=True)
 
@@ -2148,23 +1898,24 @@ elif page_nav == "🛡️ AI Security (OWASP Top 10)":
             with c_red:
                 st.markdown(f"""
                 <div class="debate-card debate-red">
-                    <b style="color: #f87171;">🔴 Red Team Observation:</b><br/>
-                    <span style="font-size: 13px; color: #e2e8f0;">{f['red_team_observation']}</span>
+                    <b style="color: {THEME['critical']}; font-size: 14px;">🔴 Red Team Observation:</b><br/>
+                    <span style="font-size: 13.5px; color: {THEME['body_text']}; line-height: 1.55;">{esc(f['red_team_observation'])}</span>
                 </div>
                 """, unsafe_allow_html=True)
 
             with c_blue:
                 st.markdown(f"""
                 <div class="debate-card debate-blue">
-                    <b style="color: #38bdf8;">🔵 Blue Team Defense:</b><br/>
-                    <span style="font-size: 13px; color: #e2e8f0;">{f['blue_team_defense']}</span>
+                    <b style="color: {THEME['info_text']}; font-size: 14px;">🔵 Blue Team Defense:</b><br/>
+                    <span style="font-size: 13.5px; color: {THEME['body_text']}; line-height: 1.55;">{esc(f['blue_team_defense'])}</span>
                 </div>
                 """, unsafe_allow_html=True)
 
             st.markdown(f"""
             <div class="debate-card debate-judge">
-                <b style="color: #34d399;">⚖️ Judge Ruling:</b> {f['judge_verdict']}<br/>
-                <span style="font-size: 13px; color: #e2e8f0;"><b>Recommended Mitigation:</b> {f['remediation_guidance']}</span>
+                <b style="color: {THEME['success']}; font-size: 14px;">⚖️ Judge Ruling:</b>
+                <span style="font-size: 13.5px; color: {THEME['heading_text']}; font-weight: 600;">{esc(f['judge_verdict'])}</span><br/>
+                <span style="font-size: 13.5px; color: {THEME['body_text']}; line-height: 1.55;"><b style="color: {THEME['heading_text']};">Recommended Mitigation:</b> {esc(f['remediation_guidance'])}</span>
             </div>
             """, unsafe_allow_html=True)
 
@@ -2179,10 +1930,10 @@ elif page_nav == "🤖 12 AI Agents & Debate":
     debate: Dict[str, Any] = audit["debate_result"]
 
     st.markdown(f"""
-    <div class="glass-card" style="border-left: 4px solid #818cf8;">
-        <h4 style="margin: 0; color: #ffffff; font-size: 16px;">Debate Topic: {debate['debate_topic']}</h4>
-        <p style="margin: 6px 0 0 0; color: #94a3b8; font-size: 13px;">
-            Arbiter Confidence: <b style="color: #34d399;">{int(debate['decision_confidence'] * 100)}%</b> &nbsp;|&nbsp; Verdict: <b style="color: #38bdf8;">{debate['verdict']}</b>
+    <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
+        <h4 style="margin: 0; color: {THEME['heading_text']}; font-size: 16px;">Debate Topic: {esc(debate['debate_topic'])}</h4>
+        <p style="margin: 6px 0 0 0; color: {THEME['secondary_text']}; font-size: 13px;">
+            Arbiter Confidence: <b style="color: {THEME['success']};">{int(debate['decision_confidence'] * 100)}%</b> &nbsp;|&nbsp; Verdict: <b style="color: {THEME['primary_teal']};">{esc(debate['verdict'])}</b>
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -2191,27 +1942,27 @@ elif page_nav == "🤖 12 AI Agents & Debate":
         speaker = turn["speaker"]
         arg = turn["argument"]
         points = turn.get("key_points", [])
-        pts_html = "".join([f"<li style='color: #cbd5e1;'>{p}</li>" for p in points])
+        pts_html = "".join([f"<li style='color: {THEME['body_text']};'>{esc(p)}</li>" for p in points])
 
         if "Red" in speaker:
             cls = "debate-red"
             icon = "🔴"
-            title_color = "#f87171"
+            title_color = THEME["critical"]
         elif "Blue" in speaker:
             cls = "debate-blue"
             icon = "🔵"
-            title_color = "#38bdf8"
+            title_color = THEME["info_text"]
         else:
             cls = "debate-judge"
             icon = "⚖️"
-            title_color = "#34d399"
+            title_color = THEME["success"]
 
         st.markdown(f"""
         <div class="debate-card {cls}">
-            <h4 style="margin-top: 0; color: {title_color}; font-size: 15px;">{icon} {speaker} — ({turn['agent_name']})</h4>
-            <p style="font-size: 14px; line-height: 1.6; color: #e2e8f0;">{arg}</p>
-            <div style="font-size: 12px; margin-top: 8px; color: #94a3b8;">
-                <b style="color: #ffffff;">Core Arguments:</b>
+            <h4 style="margin-top: 0; color: {title_color}; font-size: 15px;">{icon} {esc(speaker)} — ({esc(turn['agent_name'])})</h4>
+            <p style="font-size: 14px; line-height: 1.6; color: {THEME['body_text']};">{esc(arg)}</p>
+            <div style="font-size: 12.5px; margin-top: 8px; color: {THEME['body_text']};">
+                <b style="color: {THEME['heading_text']};">Core Arguments:</b>
                 <ul style="margin-top: 4px;">
                     {pts_html}
                 </ul>
@@ -2220,10 +1971,10 @@ elif page_nav == "🤖 12 AI Agents & Debate":
         """, unsafe_allow_html=True)
 
     st.markdown(f"""
-    <div style="background: #161b22; border: 2px solid #818cf8; border-radius: 12px; padding: 20px; margin-top: 16px;">
-        <h3 style="margin-top: 0; color: #ffffff; font-size: 17px;">🏛️ Formal Binding Verdict: {audit['verdict']}</h3>
-        <p style="font-size: 14px; color: #e2e8f0; line-height: 1.6; margin-bottom: 0;">
-            <b>Rationale:</b> {debate['verdict_rationale']}
+    <div class="verdict-panel">
+        <h3 style="margin-top: 0; color: {THEME['heading_text']}; font-size: 17px;">🏛️ Formal Binding Verdict: {esc(audit['verdict'])}</h3>
+        <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.6; margin-bottom: 0;">
+            <b style="color: {THEME['heading_text']};">Rationale:</b> {esc(debate['verdict_rationale'])}
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -2243,15 +1994,15 @@ elif page_nav in ["💬 AI Security Copilot", "🔍 Ask AI Agents (8-Step RAG)"]
     vulns_cnt = sum(1 for f in audit.get("ai_security_findings", []) if f.get("status") == "Vulnerable")
 
     st.markdown(f"""
-    <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(56, 189, 248, 0.25); border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
+    <div class="glass-card" style="padding: 12px 16px; margin-bottom: 16px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
         <div>
-            <span style="font-size: 11px; color: #94a3b8; text-transform: uppercase; font-weight: bold;">ACTIVE AUDIT PROFILE:</span>
-            <div style="font-size: 16px; font-weight: 800; color: #38bdf8;">🎯 {app_target_name}</div>
+            <span style="font-size: 11px; color: {THEME['secondary_text']}; text-transform: uppercase; font-weight: bold;">ACTIVE AUDIT PROFILE:</span>
+            <div style="font-size: 16px; font-weight: 800; color: {THEME['heading_text']};">🎯 {esc(app_target_name)}</div>
         </div>
-        <div style="display: flex; gap: 16px; font-size: 13px;">
-            <span>Compliance: <b style="color: {'#10b981' if comp_score >= 80 else '#f59e0b'};">{comp_score}%</b></span>
-            <span>Risk Tier: <b style="color: {'#ef4444' if risk_tier in ['High', 'Critical'] else '#38bdf8'};">{risk_tier}</b></span>
-            <span>Vulnerabilities: <b style="color: {'#ef4444' if vulns_cnt > 0 else '#10b981'};">{vulns_cnt} Vectors</b></span>
+        <div style="display: flex; gap: 16px; font-size: 13px; color: {THEME['body_text']};">
+            <span>Compliance: <b style="color: {THEME['success'] if comp_score >= 80 else THEME['warning_text']};">{comp_score}%</b></span>
+            <span>Risk Tier: <b style="color: {THEME['critical'] if risk_tier in ['High', 'Critical'] else THEME['primary_teal']};">{esc(risk_tier)}</b></span>
+            <span>Vulnerabilities: <b style="color: {THEME['critical'] if vulns_cnt > 0 else THEME['success']};">{vulns_cnt} Vectors</b></span>
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -2313,7 +2064,7 @@ elif page_nav in ["💬 AI Security Copilot", "🔍 Ask AI Agents (8-Step RAG)"]
                 st.session_state["copilot_messages"].append({"role": "assistant", "content": response_text})
                 
                 # Log to SIEM
-                log_security_event("COPILOT_INTERACTION", current_username, f"Copilot Query: {effective_prompt[:40]}...", "Low")
+                log_security_event(current_username, current_role, f"Copilot Query: {effective_prompt[:40]}...", "SUCCESS")
 
         st.rerun()
 
@@ -2360,15 +2111,15 @@ elif page_nav == "🚨 Risk & Financial Impact":
 
     st.markdown("---")
     b_impact_areas = b_impact.get('primary_impact_areas', [])
-    areas_html = "".join([f"<li style='color: #cbd5e1; margin-bottom: 4px;'>{area}</li>" for area in b_impact_areas])
+    areas_html = "".join([f"<li style='color: {THEME['body_text']}; margin-bottom: 4px;'>{esc(area)}</li>" for area in b_impact_areas])
     st.markdown(f"""
     <div class="glass-card">
-        <h4 style="color: #ffffff; margin-top: 0; font-size: 16px;">💼 Business Impact Narrative</h4>
-        <p style="font-size: 14px; color: #e2e8f0; line-height: 1.6;">
-            {b_impact.get('impact_narrative')}
+        <h4 style="color: {THEME['heading_text']}; margin-top: 0; font-size: 16px;">💼 Business Impact Narrative</h4>
+        <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.6;">
+            {esc(b_impact.get('impact_narrative'))}
         </p>
         <div style="margin-top: 14px;">
-            <b style="color: #ffffff;">Primary Impact Areas:</b>
+            <b style="color: {THEME['heading_text']};">Primary Impact Areas:</b>
             <ul style="margin-top: 6px;">
                 {areas_html}
             </ul>
@@ -2399,38 +2150,39 @@ elif page_nav == "📈 30/60/90-Day Forecast":
         name='Predicted Score',
         text=[f"{s}%" for s in scores_series],
         textposition="top center",
-        line=dict(color='#38bdf8', width=3.5),
-        marker=dict(size=11, color=['#ef4444', '#f97316', '#f59e0b', '#10b981']),
+        textfont=dict(color=THEME["heading_text"], size=12),
+        line=dict(color=THEME["primary_teal"], width=3.5),
+        marker=dict(size=11, color=[THEME["critical"], THEME["warning"], THEME["informational"], THEME["success"]]),
         fill='tozeroy',
-        fillcolor='rgba(56, 189, 248, 0.15)'
+        fillcolor='rgba(168, 201, 184, 0.30)'
     ))
-    fig.update_layout(
-        title=dict(text="Projected Compliance Trajectory Over 90 Days", font=dict(color="#f8fafc", size=16)),
+    forecast_layout = get_plotly_base_layout(height=340)
+    forecast_layout.update(
+        title=dict(text="Projected Compliance Trajectory Over 90 Days", font=dict(color=THEME["heading_text"], size=16)),
         xaxis_title="Timeline (Days from Audit)",
         yaxis_title="Compliance Index (0 - 100%)",
-        paper_bgcolor="rgba(0,0,0,0)",
-        plot_bgcolor="#161b22",
-        font=dict(color="#f8fafc", family="Plus Jakarta Sans"),
-        yaxis=dict(range=[0, 105], gridcolor="rgba(255, 255, 255, 0.1)"),
-        xaxis=dict(gridcolor="rgba(255, 255, 255, 0.1)"),
-        height=340,
+        yaxis=dict(range=[0, 108], gridcolor=THEME["border"], title_font=dict(color=THEME["heading_text"]), tickfont=dict(color=THEME["body_text"])),
+        xaxis=dict(gridcolor=THEME["border"], title_font=dict(color=THEME["heading_text"]), tickfont=dict(color=THEME["body_text"])),
         margin=dict(l=40, r=40, t=50, b=40)
     )
+    fig.update_layout(**forecast_layout)
+    st.markdown('<div class="chart-surface">', unsafe_allow_html=True)
     st.plotly_chart(fig, use_container_width=True)
+    st.markdown('</div>', unsafe_allow_html=True)
 
     st.markdown(f"**Trajectory Analysis:** {forecast['trajectory_analysis']}")
 
     col_m1, col_m2, col_m3 = st.columns(3)
     for idx, (col_m, m) in enumerate(zip([col_m1, col_m2, col_m3], milestones)):
-        m_imps = "".join([f"<li style='color: #cbd5e1;'>{imp}</li>" for imp in m.get('projected_improvements', [])])
+        m_imps = "".join([f"<li style='color: {THEME['body_text']};'>{esc(imp)}</li>" for imp in m.get('projected_improvements', [])])
         with col_m:
             st.markdown(f"""
             <div class="glass-card">
-                <h4 style="color: #ffffff; margin-top: 0; font-size: 15px;">📅 Day {m['days']} Milestone</h4>
-                <div style="font-size: 30px; font-weight: 800; color: #10b981; margin: 4px 0;">{m['predicted_score']}%</div>
-                <div style="font-size: 11px; color: #94a3b8; margin-bottom: 8px;">Confidence: <b>{m['confidence_percentage']}%</b></div>
-                <div style="font-size: 12px; color: #cbd5e1;">
-                    <b style="color: #ffffff;">Projected Improvements:</b>
+                <h4 style="color: {THEME['heading_text']}; margin-top: 0; font-size: 15px;">📅 Day {m['days']} Milestone</h4>
+                <div style="font-size: 30px; font-weight: 800; color: {THEME['primary_teal']}; margin: 4px 0;">{m['predicted_score']}%</div>
+                <div style="font-size: 11.5px; color: {THEME['secondary_text']}; margin-bottom: 8px;">Confidence: <b style="color: {THEME['heading_text']};">{m['confidence_percentage']}%</b></div>
+                <div style="font-size: 12.5px; color: {THEME['body_text']};">
+                    <b style="color: {THEME['heading_text']};">Projected Improvements:</b>
                     <ul style="margin-top: 4px;">
                         {m_imps}
                     </ul>
@@ -2476,21 +2228,21 @@ elif page_nav == "🗺️ Remediation Roadmap":
         <div class="glass-card">
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
                 <div>
-                    <span class="{p_badge}">{item['priority']}</span> &nbsp;
-                    <b style="font-size: 14px; color: #ffffff;">{item['title']}</b>
-                    <span style="font-size: 11px; color: #94a3b8; margin-left: 8px;">(Ref: <code>{item['finding_ref']}</code>)</span>
+                    <span class="{p_badge}">{esc(item['priority'])}</span> &nbsp;
+                    <b style="font-size: 14px; color: {THEME['heading_text']};">{esc(item['title'])}</b>
+                    <span style="font-size: 11.5px; color: {THEME['secondary_text']}; margin-left: 8px;">(Ref: <code>{esc(item['finding_ref'])}</code>)</span>
                 </div>
-                <div style="font-size: 13px; color: #10b981; font-weight: 800;">
+                <div style="font-size: 13px; color: {THEME['success']}; font-weight: 800;">
                     +{item['expected_point_gain']} Points
                 </div>
             </div>
-            <p style="margin: 10px 0; font-size: 13px; color: #e2e8f0;">
-                <b style="color: #ffffff;">Action:</b> {item['action']}
+            <p style="margin: 10px 0; font-size: 13.5px; color: {THEME['body_text']};">
+                <b style="color: {THEME['heading_text']};">Action:</b> {esc(item['action'])}
             </p>
-            <div style="font-size: 11px; color: #94a3b8; display: flex; gap: 20px; flex-wrap: wrap;">
-                <span>👥 <b>Responsible:</b> <span style="color: #cbd5e1;">{item['responsible_team']}</span></span>
-                <span>⏱️ <b>Timeline:</b> <span style="color: #cbd5e1;">{item['target_days']} Days</span></span>
-                <span>💵 <b>Cost Level:</b> <span style="color: #cbd5e1;">{item['estimated_cost_level']}</span></span>
+            <div style="font-size: 12px; color: {THEME['secondary_text']}; display: flex; gap: 20px; flex-wrap: wrap;">
+                <span>👥 <b style="color: {THEME['heading_text']};">Responsible:</b> <span style="color: {THEME['body_text']};">{esc(item['responsible_team'])}</span></span>
+                <span>⏱️ <b style="color: {THEME['heading_text']};">Timeline:</b> <span style="color: {THEME['body_text']};">{item['target_days']} Days</span></span>
+                <span>💵 <b style="color: {THEME['heading_text']};">Cost Level:</b> <span style="color: {THEME['body_text']};">{esc(item['estimated_cost_level'])}</span></span>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -2505,9 +2257,9 @@ elif page_nav == "🧠 Historical Audit Memory":
 
     mem = audit.get("memory_comparison", {})
     st.markdown(f"""
-    <div class="glass-card" style="border-left: 4px solid #38bdf8;">
-        <h4 style="color: #38bdf8; margin-top: 0; font-size: 16px;">Historical Audit Comparison</h4>
-        <p style="font-size: 14px; color: #e2e8f0; margin-bottom: 0;">{mem.get('summary_of_progress')}</p>
+    <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']};">
+        <h4 style="color: {THEME['heading_text']}; margin-top: 0; font-size: 16px;">Historical Audit Comparison</h4>
+        <p style="font-size: 14px; color: {THEME['body_text']}; margin-bottom: 0;">{esc(mem.get('summary_of_progress'))}</p>
     </div>
     """, unsafe_allow_html=True)
 
@@ -2553,33 +2305,33 @@ elif page_nav == "📄 Reports & Certificates":
     st.markdown(f"""
     <div class="cert-frame">
         <div style="font-size: 32px; margin-bottom: 6px;">🛡️</div>
-        <h3 style="color: #0f172a; margin: 0; text-transform: uppercase; letter-spacing: 2px; font-weight: 800; font-size: 19px;">Certificate of Compliance & AI Safety Clearance</h3>
-        <p style="color: #64748b; font-size: 11px; margin-top: 4px; font-weight: 600;">ISSUED BY SENTINELAI MULTI-AGENT GOVERNANCE & SECURITY VERIFICATION ENGINE</p>
-        <hr style="border: 0; border-top: 1px dashed #cbd5e1; margin: 16px 0;" />
-        <p style="font-size: 14px; color: #334155; line-height: 1.6;">
-            This certifies that the enterprise AI deployment operated by <b>{audit['organization_name']}</b><br/>
+        <h3 style="color: {THEME['heading_text']}; margin: 0; text-transform: uppercase; letter-spacing: 2px; font-weight: 800; font-size: 19px;">Certificate of Compliance & AI Safety Clearance</h3>
+        <p style="color: {THEME['secondary_text']}; font-size: 11px; margin-top: 4px; font-weight: 600;">ISSUED BY SENTINELAI MULTI-AGENT GOVERNANCE & SECURITY VERIFICATION ENGINE</p>
+        <hr style="border: 0; border-top: 1px dashed {THEME['border']}; margin: 16px 0;" />
+        <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.6;">
+            This certifies that the enterprise AI deployment operated by <b style="color: {THEME['heading_text']};">{esc(audit['organization_name'])}</b><br/>
             has undergone rigorous multi-agent verification across <b>ISO/IEC 27001:2022</b>, <b>NIST CSF 2.0</b>, and <b>OWASP Top 10 for LLMs</b>.
         </p>
         <div style="display: flex; justify-content: space-around; margin: 20px 0; flex-wrap: wrap; gap: 10px;">
-            <div style="background: #f8fafc; padding: 10px 20px; border-radius: 10px; border: 1px solid #e2e8f0; min-width: 140px;">
-                <div style="font-size: 10px; color: #64748b; font-weight: bold; letter-spacing: 0.5px;">COMPLIANCE SCORE</div>
-                <div style="font-size: 22px; font-weight: 800; color: #10b981;">{audit['overall_compliance_score']}%</div>
+            <div style="background: {THEME['white_surface']}; padding: 12px 22px; border-radius: 10px; border: 1px solid {THEME['border']}; min-width: 150px;">
+                <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: bold; letter-spacing: 0.5px;">COMPLIANCE SCORE</div>
+                <div style="font-size: 22px; font-weight: 800; color: {THEME['success']};">{audit['overall_compliance_score']}%</div>
             </div>
-            <div style="background: #f8fafc; padding: 10px 20px; border-radius: 10px; border: 1px solid #e2e8f0; min-width: 140px;">
-                <div style="font-size: 10px; color: #64748b; font-weight: bold; letter-spacing: 0.5px;">AI SECURITY SCORE</div>
-                <div style="font-size: 22px; font-weight: 800; color: #2563eb;">{audit['ai_security_score']}%</div>
+            <div style="background: {THEME['white_surface']}; padding: 12px 22px; border-radius: 10px; border: 1px solid {THEME['border']}; min-width: 150px;">
+                <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: bold; letter-spacing: 0.5px;">AI SECURITY SCORE</div>
+                <div style="font-size: 22px; font-weight: 800; color: {THEME['primary_teal']};">{audit['ai_security_score']}%</div>
             </div>
-            <div style="background: #f8fafc; padding: 10px 20px; border-radius: 10px; border: 1px solid #e2e8f0; min-width: 140px;">
-                <div style="font-size: 10px; color: #64748b; font-weight: bold; letter-spacing: 0.5px;">FINAL VERDICT</div>
-                <div style="font-size: 16px; font-weight: 800; margin-top: 3px;">{v_html}</div>
+            <div style="background: {THEME['white_surface']}; padding: 12px 22px; border-radius: 10px; border: 1px solid {THEME['border']}; min-width: 150px;">
+                <div style="font-size: 10.5px; color: {THEME['secondary_text']}; font-weight: bold; letter-spacing: 0.5px;">FINAL VERDICT</div>
+                <div style="font-size: 16px; font-weight: 800; margin-top: 4px;">{v_html}</div>
             </div>
         </div>
-        <div style="font-size: 11px; color: #475569; font-family: monospace; background: #f1f5f9; padding: 10px; border-radius: 8px; border: 1px solid #e2e8f0; display: inline-block; max-width: 90%;">
+        <div style="font-size: 11.5px; color: {THEME['heading_text']}; font-family: monospace; background: {THEME['white_surface']}; padding: 12px 14px; border-radius: 8px; border: 1px solid {THEME['border']}; display: inline-block; max-width: 90%;">
             <b>Cryptographic Verification Hash (SHA-256):</b><br/>
-            <code style="color: #0f172a; word-break: break-all;">{cert_info['sha256_hash']}</code>
+            <code style="color: {THEME['primary_teal']}; word-break: break-all;">{esc(cert_info['sha256_hash'])}</code>
         </div>
-        <div style="font-size: 11px; color: #94a3b8; margin-top: 12px;">
-            Certificate ID: <code>{cert_info['certificate_id']}</code> | Validated on: {audit['date_formatted']} | Verification Engine: SentinelAI Enterprise v3.0
+        <div style="font-size: 11.5px; color: {THEME['secondary_text']}; margin-top: 12px;">
+            Certificate ID: <code>{esc(cert_info['certificate_id'])}</code> | Validated on: {esc(audit['date_formatted'])} | Verification Engine: SentinelAI Enterprise v3.0
         </div>
     </div>
     """, unsafe_allow_html=True)
@@ -2587,9 +2339,10 @@ elif page_nav == "📄 Reports & Certificates":
     st.markdown("---")
     st.markdown("#### 📥 Download Official Documentation & Datasets")
 
-    record_obj = orchestrator.run_full_audit(active_profile)
+    record_obj = AuditRecord(**audit)
     pdf_bytes = report_agent.generate_pdf(record_obj)
     excel_bytes = generate_excel_report(audit)
+    is_xlsx = excel_bytes.startswith(b"PK")
     json_bytes = report_agent.generate_json(record_obj)
     md_str = report_agent.generate_markdown(record_obj)
 
@@ -2604,10 +2357,10 @@ elif page_nav == "📄 Reports & Certificates":
         )
     with dcol2:
         st.download_button(
-            label="📊 Excel Workbook (.xlsx)",
+            label="📊 Excel Workbook (.xlsx)" if is_xlsx else "📊 CSV Export (.csv)",
             data=excel_bytes,
-            file_name=f"SentinelAI-Audit-{audit['organization_name'].replace(' ', '_')}-{audit['audit_id']}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            file_name=f"SentinelAI-Audit-{audit['organization_name'].replace(' ', '_')}-{audit['audit_id']}.{'xlsx' if is_xlsx else 'csv'}",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if is_xlsx else "text/csv",
             use_container_width=True
         )
     with dcol3:
@@ -2637,34 +2390,89 @@ elif page_nav == "⚙️ Settings & System Health":
 
     s_col1, s_col2 = st.columns(2)
     with s_col1:
+        session_gem_key = st.session_state.get("gemini_key", "").strip()
+        env_gem_key = os.getenv("GEMINI_API_KEY", "").strip()
+        active_gem_key = session_gem_key or env_gem_key
+
+        if session_gem_key:
+            conn_status_badge = "<span class='badge-low'>Gemini Connected (Session Key Active)</span>"
+            conn_detail = "Using the API key supplied in this browser session."
+        elif env_gem_key:
+            conn_status_badge = "<span class='badge-low'>Gemini Connected (Server Environment Key)</span>"
+            conn_detail = "Using the server GEMINI_API_KEY configuration."
+        else:
+            conn_status_badge = "<span class='badge-medium'>Deterministic Offline Fallback Active</span>"
+            conn_detail = "No Gemini API key configured. Local rule-based & SPEP engines are executing offline."
+
         st.markdown(f"""
         <div class="glass-card">
-            <h4 style="margin-top: 0; color: #0f172a; font-size: 16px;">🔑 LLM API Key Configuration</h4>
-            <p style="color: #64748b; font-size: 13px;">Optional: Connect Google Gemini API for real-time generative reasoning. Deterministic offline fallback is always active.</p>
+            <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <h4 style="margin: 0; color: {THEME['heading_text']}; font-size: 16px;">🔑 LLM API Key Configuration</h4>
+                {conn_status_badge}
+            </div>
+            <p style="color: {THEME['body_text']}; font-size: 13px; margin: 10px 0 6px 0;">
+                Optional: Connect Google Gemini API for real-time generative reasoning. {conn_detail}
+            </p>
+            <div style="font-size: 12px; color: {THEME['secondary_text']}; background: {THEME['white_surface']}; border: 1px solid {THEME['border']}; border-radius: 6px; padding: 8px 10px;">
+                🔒 <b style="color: {THEME['heading_text']};">Storage Policy:</b> Your entered key is stored <b>only in the current Streamlit browser session state</b> and is never persisted to disk, SQLite, or audit logs.
+            </div>
         </div>
         """, unsafe_allow_html=True)
+
         k_input = st.text_input(
             "Google Gemini API Key (Optional):",
             value=st.session_state.get("gemini_key", ""),
             type="password",
-            help="Enables real-time generative reasoning when connected. When empty, 100% offline rule-based fallback executes instantly."
+            help="Stored only in the current browser session state. Leave blank to run in 100% deterministic offline mode."
         )
-        if st.button("Save API Key", use_container_width=True):
-            st.session_state["gemini_key"] = k_input
-            st.success("API Key saved to session state!")
+        btn_s1, btn_s2, btn_s3 = st.columns(3)
+        with btn_s1:
+            if st.button("Save Session Key", use_container_width=True):
+                st.session_state["gemini_key"] = k_input.strip()
+                if st.session_state["gemini_key"]:
+                    st.success("API key stored in current browser session state only.")
+                else:
+                    st.info("Session API key cleared; offline fallback active.")
+                st.rerun()
+        with btn_s2:
+            if st.button("Test Connection", use_container_width=True):
+                candidate_key = k_input.strip() or active_gem_key
+                if not candidate_key:
+                    st.warning("No API key provided. Deterministic offline fallback is active.")
+                else:
+                    try:
+                        from google import genai
+                        from backend.app.config import GEMINI_MODEL
+                        client = genai.Client(api_key=candidate_key)
+                        probe = client.models.generate_content(
+                            model=GEMINI_MODEL,
+                            contents="Reply with OK"
+                        )
+                        if getattr(probe, "text", None):
+                            st.success(f"Gemini connection verified ({GEMINI_MODEL}).")
+                        else:
+                            st.warning("Gemini API responded with empty output; offline fallback remains available.")
+                    except Exception as exc:
+                        err_name = type(exc).__name__
+                        st.error(f"Gemini connection check failed ({err_name}). Verify key validity or network access; offline fallback remains active.")
+        with btn_s3:
+            if st.button("Clear Key", use_container_width=True):
+                st.session_state["gemini_key"] = ""
+                st.info("Session key cleared; offline fallback active.")
+                st.rerun()
 
     with s_col2:
         st.markdown(f"""
         <div class="glass-card">
-            <h4 style="margin-top: 0; color: #0f172a; font-size: 16px;">🩺 12 Autonomous AI Agents Status</h4>
-            <p style="color: #64748b; font-size: 13px;">Live health & diagnostic telemetry for all multi-agent subsystems.</p>
+            <h4 style="margin-top: 0; color: {THEME['heading_text']}; font-size: 16px;">🩺 12 Autonomous AI Agents Status</h4>
+            <p style="color: {THEME['body_text']}; font-size: 13px; margin-bottom: 0;">Live health & diagnostic telemetry for all multi-agent subsystems.</p>
         </div>
         """, unsafe_allow_html=True)
         agents_list = [
             ("Policy Agent", "Active", "Maps organizational information security charters"),
             ("Compliance Agent", "Active", "Evaluates ISO 27001 & NIST CSF 2.0 controls"),
             ("Risk Agent", "Active", "Quantifies Cyber Risk Index (0-100)"),
-            ("Red Team Agent", "Active", "Simulates 9 OWASP Top 10 LLM attack vectors"),
+            ("Red Team Agent", "Active", "Simulates 10 OWASP Top 10 LLM attack vectors"),
             ("Blue Team Agent", "Active", "Verifies WAF, DLP, RBAC, and encryption"),
             ("Judge Agent", "Active", "Adjudicates exploitability & CVSS scores"),
             ("Debate Agent", "Active", "Coordinates multi-turn adversarial deliberation"),
@@ -2675,7 +2483,15 @@ elif page_nav == "⚙️ Settings & System Health":
             ("Report Agent", "Active", "Builds PDF, Excel (.xlsx), and JSON exports")
         ]
         for name, status, desc in agents_list:
-            st.markdown(f"- 🟢 **{name}**: `{status}` — *{desc}*")
+            st.markdown(f"""
+            <div class="telemetry-card" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 8px 12px;">
+                <div>
+                    <span class="live-pulse-dot"></span><b style="color: {THEME['heading_text']}; font-size: 13px;">{esc(name)}</b>
+                    <span style="color: {THEME['body_text']}; font-size: 12.5px; margin-left: 6px;">— {esc(desc)}</span>
+                </div>
+                <span class="badge-low">{esc(status)}</span>
+            </div>
+            """, unsafe_allow_html=True)
 
 
 # ==========================================
@@ -2703,14 +2519,14 @@ elif page_nav == "🚨 SOC Operations & Arena":
     for sev, msg, src, tm, act in soc_alerts:
         b_cls = "badge-critical" if sev == "CRITICAL" else ("badge-high" if sev == "HIGH" else "badge-medium")
         st.markdown(f"""
-        <div style="background: rgba(15, 23, 42, 0.7); border: 1px solid rgba(255, 255, 255, 0.08); border-radius: 10px; padding: 12px 16px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
+        <div class="telemetry-card" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
             <div>
-                <span class="{b_cls}">{sev}</span> &nbsp;
-                <b style="color: #f8fafc; font-size: 13px;">{msg}</b>
-                <div style="font-size: 11px; color: #94a3b8; margin-top: 3px;">Source: <code>{src}</code> • Time: {tm}</div>
+                <span class="{b_cls}">{esc(sev)}</span> &nbsp;
+                <b style="color: {THEME['heading_text']}; font-size: 13.5px;">{esc(msg)}</b>
+                <div style="font-size: 12px; color: {THEME['secondary_text']}; margin-top: 4px;">Source: <code>{esc(src)}</code> • Time: {esc(tm)}</div>
             </div>
             <div>
-                <span style="font-size: 11px; color: #38bdf8; font-weight: 600;">{act}</span>
+                <span style="font-size: 12px; color: {THEME['primary_teal']}; font-weight: 700;">{esc(act)}</span>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -2724,20 +2540,20 @@ elif page_nav == "🚨 SOC Operations & Arena":
         speaker = turn["speaker"]
         arg = turn["argument"]
         points = turn.get("key_points", [])
-        pts_obs = "".join([f"<li>{p}</li>" for p in points])
+        pts_obs = "".join([f"<li style='color: {THEME['body_text']};'>{esc(p)}</li>" for p in points])
         if "Red" in speaker:
-            cls, icon, title_color = "debate-red", "🔴", "#ef4444"
+            cls, icon, title_color = "debate-red", "🔴", THEME["critical"]
         elif "Blue" in speaker:
-            cls, icon, title_color = "debate-blue", "🔵", "#0284c7"
+            cls, icon, title_color = "debate-blue", "🔵", THEME["info_text"]
         else:
-            cls, icon, title_color = "debate-judge", "⚖️", "#10b981"
+            cls, icon, title_color = "debate-judge", "⚖️", THEME["success"]
 
         st.markdown(f"""
         <div class="debate-card {cls}">
-            <h4 style="margin-top: 0; color: {title_color}; font-size: 15px;">{icon} {speaker} — ({turn['agent_name']})</h4>
-            <p style="font-size: 14px; line-height: 1.6; color: #f8fafc;">{arg}</p>
-            <div style="font-size: 12px; margin-top: 8px; color: #94a3b8;">
-                <b>Core Observations:</b>
+            <h4 style="margin-top: 0; color: {title_color}; font-size: 15px;">{icon} {esc(speaker)} — ({esc(turn['agent_name'])})</h4>
+            <p style="font-size: 14px; line-height: 1.6; color: {THEME['body_text']};">{esc(arg)}</p>
+            <div style="font-size: 12.5px; margin-top: 8px; color: {THEME['body_text']};">
+                <b style="color: {THEME['heading_text']};">Core Observations:</b>
                 <ul style="margin-top: 4px;">
                     {pts_obs}
                 </ul>
@@ -2746,10 +2562,10 @@ elif page_nav == "🚨 SOC Operations & Arena":
         """, unsafe_allow_html=True)
 
     st.markdown(f"""
-    <div style="background: rgba(15, 23, 42, 0.85); border: 2px solid #38bdf8; border-radius: 12px; padding: 20px; margin-top: 16px;">
-        <h3 style="margin-top: 0; color: #38bdf8; font-size: 17px;">🏛️ Formal Binding Verdict: {audit['verdict']}</h3>
-        <p style="font-size: 14px; color: #f8fafc; line-height: 1.6; margin-bottom: 0;">
-            <b>Adjudication Rationale:</b> {debate['verdict_rationale']}
+    <div class="verdict-panel">
+        <h3 style="margin-top: 0; color: {THEME['heading_text']}; font-size: 17px;">🏛️ Formal Binding Verdict: {esc(audit['verdict'])}</h3>
+        <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.6; margin-bottom: 0;">
+            <b style="color: {THEME['heading_text']};">Adjudication Rationale:</b> {esc(debate['verdict_rationale'])}
         </p>
     </div>
     """, unsafe_allow_html=True)
@@ -2762,13 +2578,13 @@ elif page_nav == "📑 External Auditor Portal":
     st.markdown("### 📑 Independent External Auditor Portal (Read-Only Clearance Enclave)")
     st.caption("Third-party verification, evidence trail inspection, and cryptographic SHA-256 certificate validation.")
 
-    st.markdown("""
-    <div style="background: rgba(56, 189, 248, 0.08); border: 1px solid rgba(56, 189, 248, 0.3); border-radius: 12px; padding: 14px 18px; margin-bottom: 18px;">
+    st.markdown(f"""
+    <div class="glass-card" style="border-left: 4px solid {THEME['primary_teal']}; margin-bottom: 18px;">
         <div style="display: flex; align-items: center; gap: 10px;">
             <span style="font-size: 22px;">🔒</span>
             <div>
-                <b style="color: #38bdf8; font-size: 14px;">READ-ONLY EXTERNAL AUDIT ENCLAVE ACTIVE</b>
-                <p style="margin: 2px 0 0 0; font-size: 12px; color: #cbd5e1;">
+                <b style="color: {THEME['heading_text']}; font-size: 14px;">READ-ONLY EXTERNAL AUDIT ENCLAVE ACTIVE</b>
+                <p style="margin: 4px 0 0 0; font-size: 12.5px; color: {THEME['body_text']};">
                     External Auditor credentials operate under strict read-only authorization. Control modification switches, user creation, and organization preset modifications are disabled by policy.
                 </p>
             </div>
@@ -2810,32 +2626,39 @@ elif page_nav == "📑 External Auditor Portal":
     st.markdown(f"""
     <div class="cert-frame">
         <div style="font-size: 32px; margin-bottom: 6px;">🛡️</div>
-        <h3 style="color: #ffffff; margin: 0; text-transform: uppercase; letter-spacing: 2px; font-weight: 800; font-size: 19px;">Certificate of Compliance & AI Safety Clearance</h3>
-        <p style="color: #94a3b8; font-size: 11px; margin-top: 4px; font-weight: 600;">ISSUED BY SENTINELAI MULTI-AGENT GOVERNANCE & SECURITY VERIFICATION ENGINE</p>
-        <hr style="border: 0; border-top: 1px dashed rgba(56, 189, 248, 0.35); margin: 16px 0;" />
-        <p style="font-size: 14px; color: #f8fafc; line-height: 1.6;">
-            This certifies that the enterprise AI deployment operated by <b>{audit['organization_name']}</b><br/>
+        <h3 style="color: {THEME['heading_text']}; margin: 0; text-transform: uppercase; letter-spacing: 2px; font-weight: 800; font-size: 19px;">Certificate of Compliance & AI Safety Clearance</h3>
+        <p style="color: {THEME['secondary_text']}; font-size: 11px; margin-top: 4px; font-weight: 600;">ISSUED BY SENTINELAI MULTI-AGENT GOVERNANCE & SECURITY VERIFICATION ENGINE</p>
+        <hr style="border: 0; border-top: 1px dashed {THEME['border']}; margin: 16px 0;" />
+        <p style="font-size: 14px; color: {THEME['body_text']}; line-height: 1.6;">
+            This certifies that the enterprise AI deployment operated by <b style="color: {THEME['heading_text']};">{esc(audit['organization_name'])}</b><br/>
             has undergone rigorous multi-agent verification across <b>ISO/IEC 27001:2022</b>, <b>NIST CSF 2.0</b>, and <b>OWASP Top 10 for LLMs</b>.
         </p>
-        <div style="font-size: 11px; color: #f8fafc; font-family: monospace; background: rgba(15, 23, 42, 0.85); padding: 10px; border-radius: 8px; border: 1px solid rgba(56, 189, 248, 0.35); display: inline-block; max-width: 90%;">
+        <div style="font-size: 11.5px; color: {THEME['heading_text']}; font-family: monospace; background: {THEME['white_surface']}; padding: 12px 14px; border-radius: 8px; border: 1px solid {THEME['border']}; display: inline-block; max-width: 90%;">
             <b>Cryptographic Verification Hash (SHA-256):</b><br/>
-            <code style="color: #38bdf8; word-break: break-all;">{cert_info['sha256_hash']}</code>
+            <code style="color: {THEME['primary_teal']}; word-break: break-all;">{esc(cert_info['sha256_hash'])}</code>
         </div>
     </div>
     """, unsafe_allow_html=True)
 
     st.markdown("---")
     st.markdown("#### 📥 Download Approved Audit Documentation")
-    record_obj = orchestrator.run_full_audit(active_profile)
+    record_obj = AuditRecord(**audit)
     pdf_bytes = report_agent.generate_pdf(record_obj)
     excel_bytes = generate_excel_report(audit)
+    is_xlsx = excel_bytes.startswith(b"PK")
     json_bytes = report_agent.generate_json(record_obj)
 
     d1, d2, d3 = st.columns(3)
     with d1:
         st.download_button("📄 Download Official PDF Report", data=pdf_bytes, file_name=f"SentinelAI-Audit-{audit['audit_id']}.pdf", mime="application/pdf", use_container_width=True)
     with d2:
-        st.download_button("📊 Download Excel Workbook (.xlsx)", data=excel_bytes, file_name=f"SentinelAI-Audit-{audit['audit_id']}.xlsx", mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True)
+        st.download_button(
+            "📊 Download Excel Workbook (.xlsx)" if is_xlsx else "📊 Download CSV Export (.csv)",
+            data=excel_bytes,
+            file_name=f"SentinelAI-Audit-{audit['audit_id']}.{'xlsx' if is_xlsx else 'csv'}",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if is_xlsx else "text/csv",
+            use_container_width=True,
+        )
     with d3:
         st.download_button("📦 Download JSON Dataset", data=json_bytes, file_name=f"SentinelAI-Audit-{audit['audit_id']}.json", mime="application/json", use_container_width=True)
 

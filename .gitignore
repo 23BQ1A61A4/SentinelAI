@@ -49,6 +49,7 @@ venv.bak/
 backend/data/*.db
 backend/data/*.sqlite
 backend/data/*.sqlite3
+backend/data/.jwt_secret
 
 .DS_Store
 Thumbs.db

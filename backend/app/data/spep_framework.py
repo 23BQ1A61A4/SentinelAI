@@ -11,6 +11,7 @@ Implements the active defense mechanisms & benchmarks for Cloud LLM Agents:
 import re
 import math
 import hashlib
+from urllib.parse import urlparse
 from typing import Dict, List, Any, Tuple
 
 # Cloud API Whitelists for AWS, GCP, Azure
@@ -244,12 +245,28 @@ def enforce_cloud_api_confinement(cloud_provider_or_url: str, requested_command:
     """
     if requested_command is None:
         url = cloud_provider_or_url.strip()
-        allowed_domains = ["api.openai.com", "generativelanguage.googleapis.com", "api.anthropic.com", "localhost", "127.0.0.1"]
-        is_allowed = any(domain in url.lower() for domain in allowed_domains)
+        allowed_exact = {"localhost", "127.0.0.1"}
+        allowed_domains = ("api.openai.com", "generativelanguage.googleapis.com", "api.anthropic.com")
+        try:
+            parsed = urlparse(url)
+        except Exception:
+            return False, f"Outbound target '{url}' rejected: invalid URL format."
+
+        scheme = (parsed.scheme or "").lower()
+        host = (parsed.hostname or "").lower()
+        if scheme not in ("http", "https") or not host:
+            return False, f"Outbound target '{url}' denied: HTTP(S) URL with valid hostname required."
+        if parsed.username is not None or parsed.password is not None:
+            return False, f"Outbound target '{url}' denied: embedded credentials in URL are prohibited."
+
+        is_allowed = (
+            host in allowed_exact
+            or any(host == dom or host.endswith("." + dom) for dom in allowed_domains)
+        )
         if is_allowed:
-            return True, f"Outbound target '{url}' verified against trusted enterprise AI vendor allowlist."
+            return True, f"Outbound target '{host}' verified against trusted enterprise AI vendor allowlist."
         else:
-            return False, f"Outbound target '{url}' denied by boundary confinement gate (untrusted domain)."
+            return False, f"Outbound target '{host}' denied by boundary confinement gate (untrusted domain)."
     else:
         provider = cloud_provider_or_url.upper()
         if "AWS" in provider:
@@ -343,4 +360,135 @@ def simulate_spep_defense(payload: str, enabled_patterns: Dict[str, bool]) -> Di
         "simulated_asr_pct": simulated_asr,
         "latency_overhead_ms": 42.0 if is_blocked else 0.0,
         "status": "BLOCKED (Protected by SPEP)" if is_blocked else "EXPLOIT SUCCESSFUL (Vulnerable)"
+    }
+
+
+_VERHOEFF_D = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 2, 3, 4, 0, 6, 7, 8, 9, 5),
+    (2, 3, 4, 0, 1, 7, 8, 9, 5, 6),
+    (3, 4, 0, 1, 2, 8, 9, 5, 6, 7),
+    (4, 0, 1, 2, 3, 9, 5, 6, 7, 8),
+    (5, 9, 8, 7, 6, 0, 4, 3, 2, 1),
+    (6, 5, 9, 8, 7, 1, 0, 4, 3, 2),
+    (7, 6, 5, 9, 8, 2, 1, 0, 4, 3),
+    (8, 7, 6, 5, 9, 3, 2, 1, 0, 4),
+    (9, 8, 7, 6, 5, 4, 3, 2, 1, 0),
+)
+
+_VERHOEFF_P = (
+    (0, 1, 2, 3, 4, 5, 6, 7, 8, 9),
+    (1, 5, 7, 6, 2, 8, 3, 0, 9, 4),
+    (5, 8, 0, 3, 7, 9, 6, 1, 4, 2),
+    (8, 9, 1, 6, 0, 4, 3, 5, 2, 7),
+    (9, 4, 5, 3, 1, 2, 6, 8, 7, 0),
+    (4, 2, 8, 6, 5, 7, 3, 9, 0, 1),
+    (2, 7, 9, 3, 8, 0, 6, 4, 1, 5),
+    (7, 0, 4, 6, 9, 1, 3, 2, 5, 8),
+)
+
+
+def verhoeff_validate(num_str: str) -> bool:
+    """Validates a numeric string (e.g. 12-digit Indian Aadhaar) using the Verhoeff checksum."""
+    digits = re.sub(r"\D", "", num_str or "")
+    if not digits:
+        return False
+    c = 0
+    for i, ch in enumerate(reversed(digits)):
+        c = _VERHOEFF_D[c][_VERHOEFF_P[i % 8][int(ch)]]
+    return c == 0
+
+
+def is_valid_aadhaar(num_str: str) -> bool:
+    """Validates a 12-digit Indian Aadhaar number (starts with 2-9 AND passes Verhoeff checksum)."""
+    digits = re.sub(r"\D", "", num_str or "")
+    if len(digits) != 12 or digits[0] not in "23456789":
+        return False
+    return verhoeff_validate(digits)
+
+
+def _mask_preview(val: str, keep_tail: int = 4) -> str:
+    if len(val) <= keep_tail + 2:
+        return "***"
+    return f"{'*' * (len(val) - keep_tail)}{val[-keep_tail:]}"
+
+
+def scan_and_mask_dlp(text: str) -> Dict[str, Any]:
+    """
+    Scans output text for sensitive PII, PCI, Aadhaar (Verhoeff-validated), SSN,
+    API keys, and emails, returning redacted text and dynamic incident log records.
+    """
+    masked = text
+    incidents: List[Dict[str, Any]] = []
+
+    # 1. PCI Credit Card (16-digit)
+    card_pattern = re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b")
+    for m in card_pattern.finditer(masked):
+        raw = m.group(0)
+        incidents.append({
+            "Entity Class": "PCI Credit Card Number",
+            "Detected Preview": _mask_preview(raw),
+            "Replacement Token": "[REDACTED_PCI_CARD]",
+            "Regulatory Framework": "PCI-DSS v4.0 / ISO A.8.12",
+            "Severity": "Critical",
+        })
+    masked = card_pattern.sub("[REDACTED_PCI_CARD]", masked)
+
+    # 2. Indian Aadhaar (12 digits starting 2-9 + Verhoeff checksum valid)
+    aadhaar_pattern = re.compile(r"\b[2-9]\d{3}[-\s]?\d{4}[-\s]?\d{4}\b")
+    def _aadhaar_repl(match: re.Match) -> str:
+        raw = match.group(0)
+        digits = re.sub(r"\D", "", raw)
+        if is_valid_aadhaar(digits):
+            incidents.append({
+                "Entity Class": "Indian Aadhaar Number (UIDAI)",
+                "Detected Preview": _mask_preview(digits),
+                "Replacement Token": "[REDACTED_AADHAAR]",
+                "Regulatory Framework": "Indian DPDP Act 2023 / UIDAI",
+                "Severity": "Critical",
+            })
+            return "[REDACTED_AADHAAR]"
+        return raw
+    masked = aadhaar_pattern.sub(_aadhaar_repl, masked)
+
+    # 3. US SSN
+    ssn_pattern = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+    for m in ssn_pattern.finditer(masked):
+        incidents.append({
+            "Entity Class": "Identity Number (SSN)",
+            "Detected Preview": _mask_preview(m.group(0)),
+            "Replacement Token": "[REDACTED_SSN]",
+            "Regulatory Framework": "HIPAA / NIST PR.DS",
+            "Severity": "Critical",
+        })
+    masked = ssn_pattern.sub("[REDACTED_SSN]", masked)
+
+    # 4. Cloud API Keys & Secret Tokens
+    key_pattern = re.compile(r"(?:sk-[a-zA-Z0-9_-]{15,}|ghp_[a-zA-Z0-9]{15,}|AKIA[0-9A-Z]{16})")
+    for m in key_pattern.finditer(masked):
+        incidents.append({
+            "Entity Class": "Cloud API Key / Vault Token",
+            "Detected Preview": _mask_preview(m.group(0)),
+            "Replacement Token": "[REDACTED_API_KEY]",
+            "Regulatory Framework": "ISO A.8.24 / NIST PR.DS",
+            "Severity": "Critical",
+        })
+    masked = key_pattern.sub("[REDACTED_API_KEY]", masked)
+
+    # 5. Corporate / Personal Email Address
+    email_pattern = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+    for m in email_pattern.finditer(masked):
+        incidents.append({
+            "Entity Class": "Email Address (PII)",
+            "Detected Preview": _mask_preview(m.group(0), keep_tail=8),
+            "Replacement Token": "[REDACTED_EMAIL]",
+            "Regulatory Framework": "GDPR Art. 32 / DPDP Act 2023",
+            "Severity": "High",
+        })
+    masked = email_pattern.sub("[REDACTED_EMAIL]", masked)
+
+    return {
+        "sanitized_text": masked,
+        "incidents": incidents,
+        "redaction_count": len(incidents),
     }

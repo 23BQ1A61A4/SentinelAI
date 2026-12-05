@@ -13,11 +13,25 @@ plus legacy tables for backward compatibility.
 
 import json
 import sqlite3
-import hashlib
 from typing import List, Optional, Dict, Any
 from .config import DATABASE_PATH
 from .models.schemas import AnalysisRecord
 from .models.compliance_schemas import AuditRecord
+from .services.security import (
+    hash_password,
+    verify_password,
+    is_strong_password_hash,
+    verify_access_token,
+)
+
+VALID_ENTERPRISE_ROLES = (
+    "Super Admin",
+    "CISO",
+    "Compliance Officer",
+    "AI Engineer",
+    "SOC Analyst",
+    "External Auditor",
+)
 
 
 def get_db_connection() -> sqlite3.Connection:
@@ -204,20 +218,26 @@ def init_db():
     ]
 
     for u_name, u_pass, u_email, u_role, u_fullname in default_role_accounts:
-        cursor.execute("SELECT id FROM users WHERE username = ?", (u_name,))
+        cursor.execute("SELECT id, password_hash FROM users WHERE username = ?", (u_name,))
         existing = cursor.fetchone()
-        p_hash = hashlib.sha256(u_pass.encode("utf-8")).hexdigest()
         if not existing:
+            p_hash = hash_password(u_pass)
             cursor.execute(
                 "INSERT INTO users (username, password_hash, email, role, full_name, status) VALUES (?, ?, ?, ?, ?, ?)",
                 (u_name, p_hash, u_email, u_role, u_fullname, "Active")
             )
         else:
-            # Update role and metadata if missing
-            cursor.execute(
-                "UPDATE users SET role = ?, full_name = ?, status = 'Active' WHERE username = ?",
-                (u_role, u_fullname, u_name)
-            )
+            if not is_strong_password_hash(existing["password_hash"]):
+                p_hash = hash_password(u_pass)
+                cursor.execute(
+                    "UPDATE users SET password_hash = ?, role = ?, full_name = ?, status = 'Active' WHERE username = ?",
+                    (p_hash, u_role, u_fullname, u_name)
+                )
+            else:
+                cursor.execute(
+                    "UPDATE users SET role = ?, full_name = ? WHERE username = ?",
+                    (u_role, u_fullname, u_name)
+                )
 
     conn.commit()
     conn.close()
@@ -229,22 +249,12 @@ def authenticate_user(username: str, password: str) -> Optional[Dict[str, Any]]:
     init_db()
     conn = get_db_connection()
     cursor = conn.cursor()
-    p_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
     cursor.execute(
-        "SELECT id, username, email, role, full_name, status FROM users WHERE username = ? AND password_hash = ?",
-        (username, p_hash)
+        "SELECT id, username, email, role, full_name, status, password_hash FROM users WHERE username = ?",
+        (username,)
     )
     row = cursor.fetchone()
-    # Support 'admin' as default credential alias for preseeded 'admin123'
-    if not row and username == "admin" and password in ["admin", "admin123"]:
-        alt_pass = "admin123" if password == "admin" else "admin"
-        alt_hash = hashlib.sha256(alt_pass.encode("utf-8")).hexdigest()
-        cursor.execute(
-            "SELECT id, username, email, role, full_name, status FROM users WHERE username = ? AND password_hash = ?",
-            (username, alt_hash)
-        )
-        row = cursor.fetchone()
-    if row:
+    if row and verify_password(password, row["password_hash"]):
         user_info = {
             "id": row["id"],
             "username": row["username"],
@@ -276,7 +286,7 @@ def register_user(username: str, password: str, email: str = "", role: str = "Co
     init_db()
     conn = get_db_connection()
     cursor = conn.cursor()
-    p_hash = hashlib.sha256(password.encode("utf-8")).hexdigest()
+    p_hash = hash_password(password)
     try:
         cursor.execute(
             "INSERT INTO users (username, password_hash, email, role, full_name, status) VALUES (?, ?, ?, ?, ?, ?)",
@@ -292,6 +302,28 @@ def register_user(username: str, password: str, email: str = "", role: str = "Co
     except sqlite3.IntegrityError:
         conn.close()
         return False
+
+
+def get_user_by_username(username: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, username, email, role, full_name, status FROM users WHERE username = ?",
+        (username,),
+    )
+    row = cursor.fetchone()
+    conn.close()
+    if not row:
+        return None
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "email": row["email"] or "",
+        "role": row["role"] or "External Auditor",
+        "full_name": row["full_name"] or row["username"],
+        "status": row["status"] or "Active",
+    }
 
 
 def get_all_users() -> List[Dict[str, Any]]:
@@ -341,6 +373,84 @@ def update_user_status(user_id: int, new_status: str) -> bool:
     conn.commit()
     conn.close()
     return True
+
+
+def authorize_super_admin(auth_token: str) -> Dict[str, Any]:
+    """
+    Verifies a signed JWT and confirms against SQLite that the user is an
+    active Super Admin. Raises PermissionError on failure.
+    """
+    payload = verify_access_token(auth_token)
+    if not payload or payload.get("role") != "Super Admin":
+        raise PermissionError("Super Admin authorization required.")
+    user = get_user_by_username(payload["sub"])
+    if not user or user.get("status") == "Deactivated" or user.get("role") != "Super Admin":
+        raise PermissionError("Active Super Admin account required.")
+    return user
+
+
+def admin_update_user_role(actor_token: str, target_user_id: int, new_role: str) -> bool:
+    """Backend-authorized role mutation (Super Admin only)."""
+    actor = authorize_super_admin(actor_token)
+    if new_role not in VALID_ENTERPRISE_ROLES:
+        raise ValueError(f"Unsupported role: {new_role}")
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET role = ? WHERE id = ?", (new_role, target_user_id))
+    updated = cursor.rowcount > 0
+    cursor.execute(
+        "INSERT INTO security_logs (username, role, action, status) VALUES (?, ?, ?, ?)",
+        (actor["username"], actor["role"], f"Role Changed for User#{target_user_id} to {new_role}", "SUCCESS" if updated else "FAILURE")
+    )
+    conn.commit()
+    conn.close()
+    return updated
+
+
+def admin_update_user_status(actor_token: str, target_user_id: int, new_status: str) -> bool:
+    """Backend-authorized account status mutation (Super Admin only)."""
+    actor = authorize_super_admin(actor_token)
+    if new_status not in ("Active", "Deactivated"):
+        raise ValueError(f"Invalid status: {new_status}")
+    if target_user_id == actor["id"] and new_status == "Deactivated":
+        raise ValueError("Super Admin cannot deactivate their own active seat.")
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET status = ? WHERE id = ?", (new_status, target_user_id))
+    updated = cursor.rowcount > 0
+    cursor.execute(
+        "INSERT INTO security_logs (username, role, action, status) VALUES (?, ?, ?, ?)",
+        (actor["username"], actor["role"], f"Account Status Changed for User#{target_user_id} to {new_status}", "SUCCESS" if updated else "FAILURE")
+    )
+    conn.commit()
+    conn.close()
+    return updated
+
+
+def admin_create_user(
+    actor_token: str,
+    username: str,
+    password: str,
+    email: str = "",
+    role: str = "Compliance Officer",
+    full_name: str = "",
+) -> bool:
+    """Backend-authorized user provisioning (Super Admin only)."""
+    actor = authorize_super_admin(actor_token)
+    if role not in VALID_ENTERPRISE_ROLES:
+        raise ValueError(f"Unsupported role: {role}")
+    if not username.strip() or len(password) < 6:
+        raise ValueError("Username and passphrase (min 6 characters) are required.")
+    created = register_user(username.strip(), password, email.strip(), role=role, full_name=full_name.strip())
+    log_security_event(
+        actor["username"],
+        actor["role"],
+        f"Provisioned Account '{username.strip()}' ({role})",
+        "SUCCESS" if created else "FAILURE",
+    )
+    return created
 
 
 def log_security_event(username: str, role: str, action: str, status: str = "SUCCESS", ip: str = "127.0.0.1"):
@@ -475,7 +585,11 @@ def save_compliance_audit(record: AuditRecord, user_id: int = 1):
         record.verdict
     ))
 
-    # 2. Save findings
+    # 2. Save findings (clear existing children first to prevent duplicates on re-save)
+    cursor.execute("DELETE FROM findings WHERE audit_id = ?", (record.audit_id,))
+    cursor.execute("DELETE FROM roadmap WHERE audit_id = ?", (record.audit_id,))
+    cursor.execute("DELETE FROM memory WHERE audit_id = ?", (record.audit_id,))
+
     for c in record.controls_assessment:
         cursor.execute("""
             INSERT INTO findings (audit_id, category, control_id, title, description, severity, status, evidence)
@@ -594,12 +708,13 @@ def delete_compliance_audit(audit_id: str) -> bool:
     conn = get_db_connection()
     cursor = conn.cursor()
     cursor.execute("DELETE FROM compliance_audits WHERE audit_id = ?", (audit_id,))
+    deleted_primary = cursor.rowcount > 0
     cursor.execute("DELETE FROM audits WHERE id = ?", (audit_id,))
+    deleted_relational = cursor.rowcount > 0
     cursor.execute("DELETE FROM findings WHERE audit_id = ?", (audit_id,))
     cursor.execute("DELETE FROM risks WHERE audit_id = ?", (audit_id,))
     cursor.execute("DELETE FROM roadmap WHERE audit_id = ?", (audit_id,))
     cursor.execute("DELETE FROM memory WHERE audit_id = ?", (audit_id,))
-    deleted = cursor.rowcount > 0
     conn.commit()
     conn.close()
-    return deleted
+    return deleted_primary or deleted_relational
