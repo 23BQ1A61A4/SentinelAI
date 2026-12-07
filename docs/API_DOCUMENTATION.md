@@ -10,12 +10,12 @@
 ## 1. Authentication & Session Endpoints
 
 ### `POST /auth/login`
-- **Description**: Authenticates user against SQLite database.
+- **Description**: Authenticates user against SQLite database (with brute-force temporary cooldown rate limiting).
 - **Request Body**:
   ```json
   {
     "username": "admin",
-    "password": "admin"
+    "password": "admin123"
   }
   ```
 - **Response** (`200 OK`):
@@ -25,28 +25,28 @@
     "user": {
       "id": 1,
       "username": "admin",
-      "email": "admin@sentinelai.internal",
+      "email": "admin@sentinelai.security",
       "role": "Super Admin",
       "full_name": "Dr. Alexander Cross (Global Security Director)",
       "status": "Active"
     },
-    "token": "sentinel-session-jwt-token-2026"
+    "token": "<signed-hs256-jwt-token>"
   }
   ```
 - **Error Codes**: `401 Unauthorized` (Invalid credentials).
 
 ### `POST /auth/register`
-- **Description**: Registers a new auditor or analyst account in SQLite.
+- **Description**: Publicly registers a new read-only `External Auditor` account in SQLite (write roles require Super Admin provisioning via `/admin/users`).
 - **Request Body**:
   ```json
   {
     "username": "new_auditor",
     "password": "secure_password_123",
     "email": "auditor@enterprise.com",
-    "role": "Compliance Officer"
+    "role": "External Auditor"
   }
   ```
-- **Response** (`200 OK`): `{"status": "success", "message": "User created successfully."}`
+- **Response** (`200 OK`): `{"status": "success", "message": "User created successfully.", "role": "External Auditor"}`
 
 ---
 
@@ -75,8 +75,8 @@
 - **Response** (`200 OK`): Returns array of `OrganizationProfile` objects (FinTech, HealthCare, Retail, Defense).
 
 ### `POST /audit/custom`
-- **Description**: Triggers the 12-agent audit workflow on a custom user-defined enterprise profile.
-- **Query Parameters**: `api_key` (Optional Gemini API key for cloud LLM reasoning).
+- **Description**: Triggers the audit orchestrator workflow on a custom user-defined enterprise profile.
+- **Headers**: `Authorization: Bearer <jwt>`, optional `X-Gemini-Api-Key` (API keys passed via URL query params or request body are rejected).
 - **Request Body**: Complete `OrganizationProfile` JSON object.
 - **Response** (`200 OK`): Complete `AuditRecord` JSON object with all assessments, findings, debates, and forecasts.
 
@@ -98,7 +98,7 @@
 - **Error Codes**: `404 Not Found`.
 
 ### `DELETE /audit/{audit_id}`
-- **Description**: Removes an audit and cascades deletion across all 7 relational SQLite tables.
+- **Description**: Removes an audit inside a transaction (`Super Admin` / `CISO` only), deleting child rows (`findings`, `risks`, `roadmap`, `memory`, `reports`, `evidence_chain`) before removing parent rows in `audits` and `compliance_audits` while preserving all unrelated records.
 - **Response** (`200 OK`): `{"success": true, "message": "Audit AUDIT-... deleted."}`
 
 ---
@@ -121,3 +121,18 @@
 ### `GET /report/{audit_id}/json`
 - **Description**: Returns structured machine-readable JSON dataset.
 - **Response Content-Type**: `application/json`.
+
+---
+
+## 6. Compliance Policy Management & Evidence Annotation Endpoints (JWT Protected)
+
+- `GET /compliance/policy-sources`: Returns the registered external SANS/university/company policy reference metadata (`external_reference_only_not_fetched`).
+- `GET /compliance/policy-documents`: Lists seeded `[SYNTHETIC]` and user-ingested policy documents stored in SQLite (`compliance_policy_documents`).
+- `POST /compliance/policy-documents/ingest`: Validates and persists a real or explicitly `[SYNTHETIC]` policy document (write-permitted roles only; `External Auditor` receives `403`).
+- `GET /compliance/annotations`: Lists raw dual-annotator submissions and paired comparison items (`doc_id` optional query filter).
+- `POST /compliance/annotations`: Validates security control code, 3-class coverage label, exact policy evidence-span substring, and independent 2-annotator rule (`annotator_1 != annotator_2`, returning `400` on duplicate annotator ID).
+- `GET /compliance/kappa`: Computes exact 3×3 multi-class Cohen's Kappa (`FULLY COVERED`, `PARTIALLY COVERED`, `NOT COVERED`) over paired SQLite annotations; accepts `include_illustrative_if_empty=true` to return a clearly labeled illustrative sample when DB pairs are empty.
+- `GET /compliance/disagreements`: Returns paired control records where `annotator_1` and `annotator_2` labels disagree, alongside persisted adjudications.
+- `POST /compliance/adjudicate`: Records a resolved final annotated gold label, evidence span, and rationale into SQLite (write-permitted roles only).
+- `GET /compliance/export/template/{doc_id}`: Downloads a 14-control CSV annotation template for offline dual human annotation.
+- `GET /compliance/export/gold-labels`: Exports persisted policy documents, paired dual annotations, Cohen's Kappa summary, and adjudications as JSON.

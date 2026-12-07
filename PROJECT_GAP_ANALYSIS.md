@@ -23,18 +23,18 @@ This gap analysis documents:
 
 ## 2. Feature-by-Feature Gap Analysis Matrix
 
-| Workstream / Module | Specified Requirement | Current Status | Findings & Implementation Evidence |
+| Functional Area | Specified Requirement | Current Status | Findings & Implementation Evidence |
 | :--- | :--- | :--- | :--- |
-| **M1: Control Catalogue & Threat Taxonomy** | NIST SP 800-53 Rev. 5, ISO 27001 OLIR mapping, OWASP LLM 2025 threats, questionnaire, validator script. | **VERIFIED WORKING (100%)** | 14 NIST controls in `controls.json`/`.csv`, 24 ISO OLIR crosswalk relationships in `iso_nist_mapping.csv`, 10 threats in `threats.json`, many-to-many evidence chain in `threat_control_mapping.json`, 13-item questionnaire in `questionnaire.json`. Standalone validator `validator.py` and `run_validator.bat` execute with zero errors. |
-| **M2: Compliance Assessment Engine** | Automated control evaluation against organization profile, status assignment (`Compliant`, `Partially Compliant`, `Non-Compliant`), score calculation (0–100). | **VERIFIED WORKING (100%)** | Implemented in `backend/app/agents/compliance_agent.py`. Evaluates both ISO 27001 and NIST CSF 2.0 with weighted scoring and deterministic evidence generation. |
-| **M3: Policy Processing & RAG** | Document upload, chunking, TF-IDF / vector search, citation verification, ground-truth extraction. | **VERIFIED WORKING (95%)** | 8-step hybrid RAG implemented in `backend/app/services/rag_service.py` with cosine similarity + BM25 keyword matching and citation span verification. Handles missing documents gracefully without hallucinating. |
-| **M4: AI Security Testing / Red Team** | Safe controlled simulation of OWASP LLM threats (Prompt Injection, Jailbreaks, PII Leakage, Excessive Agency, Supply Chain). | **VERIFIED WORKING (100%)** | Implemented in `backend/app/agents/red_team_agent.py` and interactive testbed in `frontend/app.py`. All 10 OWASP LLM attack vectors simulated safely with deterministic observation logs. |
-| **M5: Multi-Agent Collaboration** | 12 distinct agents (Policy, Compliance, Risk, Red Team, Blue Team, Judge, Debate, Decision, Forecast, Roadmap, Memory, Report). | **VERIFIED WORKING (100%)** | Orchestrated by `ComplianceOrchestrator` in `backend/app/agents/compliance_orchestrator.py`. Sequential execution tracking timings per agent with zero circular imports. |
-| **M6: Judge, Risk & Decision Engine** | Red vs Blue deliberation, evidence validation, impartial Judge ruling, overall risk score calculation. | **VERIFIED WORKING (100%)** | Multi-round debate implemented in `debate_engine.py`, ruling in `judge_agent.py`, final verdict in `decision_agent.py`, and composite risk scoring in `risk_agent.py`. |
-| **M7: Remediation & Forecasting** | Actionable P1/P2/P3 roadmap, responsible teams, 30/60/90-day trajectory forecast, financial liability modeling ($5M–$12M). | **VERIFIED WORKING (100%)** | Implemented in `roadmap_agent.py`, `forecast_agent.py`, and `ceo_agent.py`. Mathematical exposure model grounds financial impact in company revenue and breach blast radius. |
-| **M8: Dashboard & Application** | Full-stack Streamlit frontend with 6 role personas, login gate, RBAC routing, dark theme, interactive toggles. | **VERIFIED WORKING (100%)** | 2,443-line command center in `frontend/app.py`. Implements Obsidian Falcon Dark Glass theme, 6 quick-demo persona cards, 14 defense toggles, and live radar charts. |
-| **M9: Reports & Evidence** | Downloadable PDF, Excel, JSON, and Markdown reports with SHA-256 cryptographic verification. | **VERIFIED WORKING (100%)** | Generated via `report_agent.py` (ReportLab PDF), `excel_generator.py` (multi-sheet OpenPyXL), and `hasher.py` (SHA-256 certificate hash). |
-| **M10: Integration & Evaluation** | Complete frontend-backend-database integration, SQLite persistence, offline fallback. | **VERIFIED WORKING (95%)** | SQLite schema (7 tables + `security_logs`) in `database.py`. FastAPI endpoints active. Dual-runtime operates deterministically offline when Gemini API key is absent. |
+| **Security Control Catalogue & Threat Mapping** | NIST SP 800-53 Rev. 5, NIST CSF 2.0, ISO 27001 OLIR mapping, OWASP LLM 2025 threats, questionnaire, validator script. | **VERIFIED WORKING (100%)** | 14 NIST controls in `controls.json`/`.csv`, 24 ISO OLIR crosswalk relationships in `iso_nist_mapping.csv`, 10 threats in `threats.json`, 32 normalized threat-to-control CSV edges, and 14-item questionnaire in `questionnaire.json`. |
+| **Compliance Assessment Engine** | Automated control evaluation against organization profile, status assignment (`Compliant`, `Partially Compliant`, `Non-Compliant`), score calculation (0–100). | **VERIFIED WORKING (100%)** | Implemented in `backend/app/agents/compliance_agent.py`. Evaluates both ISO 27001 and NIST CSF 2.0 with weighted scoring and deterministic evidence generation. |
+| **Policy Processing & Retrieval-Augmented Generation (RAG)** | Document upload, chunking, TF-IDF / vector search, citation verification, ground-truth extraction. | **IMPLEMENTED (RUNTIME TESTS PENDING)** | 8-step TF-IDF hybrid RAG implemented in `backend/app/services/rag_service.py` plus standalone retrieval utility (`modules/rag_system/mini_rag.py`) reusing `backend/app/rag/`. |
+| **AI Security Testing / Red Team** | Safe controlled simulation of OWASP LLM threats (Prompt Injection, Jailbreaks, PII Leakage, Excessive Agency, Supply Chain). | **VERIFIED WORKING (100%)** | Implemented in `backend/app/agents/red_team_agent.py` and interactive testbed in `frontend/app.py`. All 10 OWASP LLM attack vectors simulated safely with deterministic observation logs. |
+| **Multi-Agent Collaboration** | 12 distinct agents (Policy, Compliance, Risk, Red Team, Blue Team, Judge, Debate, Decision, Forecast, Roadmap, Memory, Report). | **VERIFIED WORKING (100%)** | Orchestrated by `ComplianceOrchestrator` in `backend/app/agents/compliance_orchestrator.py`. Sequential execution tracking timings per agent with zero circular imports. |
+| **Judge, Risk & Decision Engine** | Red vs Blue deliberation, evidence validation, impartial Judge ruling, overall risk score calculation. | **VERIFIED WORKING (100%)** | Multi-round debate implemented in `debate_engine.py`, ruling in `judge_agent.py`, final verdict in `decision_agent.py`, and composite risk scoring in `risk_agent.py`. |
+| **Remediation & Forecasting** | Actionable P1/P2/P3 roadmap, responsible teams, 30/60/90-day trajectory forecast, financial liability modeling ($5M–$12M). | **VERIFIED WORKING (100%)** | Implemented in `roadmap_agent.py`, `forecast_agent.py`, and `ceo_agent.py`. Mathematical exposure model grounds financial impact in company revenue and breach blast radius. |
+| **Security Operations Dashboard** | Full-stack Streamlit frontend with 6 role personas, login gate, RBAC routing, clean theme, interactive toggles. | **VERIFIED WORKING (100%)** | Enterprise Command Center in `frontend/app.py`. Implements 6 role personas, 14 defense toggles, Policy Corpus & Evidence Annotation UI, and radar charts. |
+| **Compliance Reporting & Evidence Vault** | Downloadable PDF, Excel, JSON, and Markdown reports with SHA-256 cryptographic verification. | **VERIFIED WORKING (100%)** | Generated via `report_agent.py` (ReportLab PDF), `excel_generator.py` (multi-sheet OpenPyXL), and `hasher.py` (SHA-256 certificate hash). |
+| **Platform Integration, Persistence & Evaluation** | Complete frontend-backend-database integration, SQLite persistence, offline fallback. | **VERIFIED WORKING (95%)** | SQLite schema (`analyses.db`) in `database.py`. FastAPI endpoints active. Dual-runtime operates deterministically offline when Gemini API key is absent. |
 
 ---
 
@@ -51,13 +51,13 @@ This gap analysis documents:
 - **Resolution**: Refactored both functions in `spep_framework.py` into polymorphic handlers with optional second arguments (`untrusted_data=None` and `requested_command=None`), returning clean tuples for UI testbeds while preserving full dictionary payloads for pipeline execution.
 
 ### 🔴 Issue 3: Missing Knowledge Base Crosswalk JSON in Target Folder
-- **Symptom**: `FileNotFoundError` suppressed silently when UI attempted to read `knowledge_base/m1_control_catalogue_threat_taxonomy.json`.
+- **Symptom**: `FileNotFoundError` suppressed silently when UI attempted to read `knowledge_base/control_catalogue_threat_taxonomy.json`.
 - **Root Cause**: File was missing from target `knowledge_base/` directory.
-- **Resolution**: Created `knowledge_base/m1_control_catalogue_threat_taxonomy.json` (162 lines) covering all 10 OWASP LLM threats cross-mapped with MITRE ATLAS, NIST CSF 2.0, NIST SP 800-53, and ISO 27001.
+- **Resolution**: Created `knowledge_base/control_catalogue_threat_taxonomy.json` (162 lines) covering all 10 OWASP LLM threats cross-mapped with MITRE ATLAS, NIST CSF 2.0, NIST SP 800-53, and ISO 27001.
 
 ### 🟡 Issue 4: Legacy Test Suite Scope Mismatch
-- **Symptom**: Existing tests in `backend/tests/` tested legacy code inspection endpoints (`test_api_e2e.py`, `test_code_analysis_agent.py`) and lacked test coverage for the Compliance Auditor pipeline, 12 agents, M1 catalogue, and database operations.
-- **Resolution**: Authored comprehensive dedicated test suites for `ComplianceOrchestrator`, individual compliance agents, SQLite 7-table schema, and report generation.
+- **Symptom**: Earlier tests in `backend/tests/` tested legacy code inspection endpoints (`test_api_e2e.py`, `test_code_analysis_agent.py`) and lacked test coverage for the Compliance Auditor pipeline, 12 agents, Security Control Catalogue, and database operations.
+- **Resolution**: Authored dedicated test suites for `ComplianceOrchestrator`, individual compliance agents, SQLite relational schema, Security Control Catalogue integrity, and report generation.
 
 ---
 
@@ -73,25 +73,22 @@ This gap analysis documents:
 
 ```mermaid
 flowchart TD
-    G1["Phase 1: Gap Analysis & Code Audit (Complete)"] --> G2["Phase 2: Bug Fixes & SPEP Refactoring (Complete)"]
-    G2 --> G3["Phase 3: Module 1 Catalogue & Crosswalk (Complete)"]
-    G3 --> G4["Phase 4: Multi-Agent Pipeline Integration (Complete)"]
-    G4 --> G5["Phase 5: Automated Testing & Test Suite Expansion (In Progress)"]
-    G5 --> G6["Phase 6: Full 12-Document Project Documentation (In Progress)"]
-    G6 --> G7["Phase 7: Final Packaging, ZIP & Acceptance Sign-off"]
+    G1["Gap Analysis & Code Audit"] --> G2["SPEP Refactoring & Hardening"]
+    G2 --> G3["Security Control Catalogue & Threat Mapping"]
+    G3 --> G4["Multi-Agent Pipeline Integration"]
+    G4 --> G5["Automated Testing & Evaluation"]
+    G5 --> G6["Integrated System Documentation"]
 ```
 
 ---
 
-## 6. Current Completion Status
+## 6. Architecture Summary Checklist
 
-| Dimension | Completion Percentage | Verification Status |
+| Dimension | Implemented Subsystem Status | Notes |
 | :--- | :--- | :--- |
-| **Backend API & Orchestration** | 100% | Verified via FastAPI endpoints & deterministic offline execution. |
-| **12 Multi-Agent Architecture** | 100% | Verified via `ComplianceOrchestrator.run_full_audit()`. |
-| **M1 Catalogue & Crosswalks** | 100% | Verified via `validator.py` with 100% pass rate. |
-| **Streamlit 13-Page UI** | 100% | Verified via local browser execution (`http://localhost:8501`). |
-| **Reporting & Export** | 100% | Verified for PDF, Excel, JSON, and SHA-256 certificate hash. |
-| **Test Suite Coverage** | 95% | Expanded to cover all 12 agents, M1 catalogue, and database. |
-| **Documentation Suite** | 90% | 12 comprehensive documents authored for viva & project review. |
-| **OVERALL PROJECT COMPLETION** | **98%** | **Research-Ready & Demonstration-Grade** |
+| **Backend API & Orchestration** | Implemented | FastAPI endpoints, JWT/RBAC, & deterministic offline execution. |
+| **12 Multi-Agent Architecture** | Implemented | `ComplianceOrchestrator.run_full_audit()`. |
+| **Security Control Catalogue & Crosswalks** | Implemented | Validated programmatically via `validator.py` (14/14 controls, CSF 2.0, M:N CSV). |
+| **Streamlit Command Center** | Implemented | Role-based pages, Policy Corpus & Evidence Annotation tab, and research labs. |
+| **Reporting & Export** | Implemented | PDF, Excel (`.xlsx`), JSON, Markdown, and SHA-256 certificate checksums. |
+| **Documentation Suite** | Implemented | Feature, architecture, API, database, testing, and usage guides. |

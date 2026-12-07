@@ -97,6 +97,25 @@ class ComplianceOrchestrator:
         overall_risk_score = risk_res["overall_risk_score"]
         timings["Risk Agent"] = round((time.time() - t0) * 1000, 2)
 
+        # Optional live Gemini prompt callback shared across Debate Engine and Executive Summary
+        active_api_key = (api_key or os.getenv("GEMINI_API_KEY", "")).strip()
+        llm_state = {"used": False}
+
+        def _gemini_prompt_callback(prompt_text: str) -> Optional[str]:
+            if not active_api_key:
+                return None
+            from google import genai
+            client = genai.Client(api_key=active_api_key)
+            resp = client.models.generate_content(
+                model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+                contents=prompt_text,
+            )
+            txt = getattr(resp, "text", None)
+            if txt and txt.strip():
+                llm_state["used"] = True
+                return txt.strip()
+            return None
+
         # 7. AI Debate Engine
         t0 = time.time()
         debate_result = self.debate_engine.conduct_debate(
@@ -104,7 +123,9 @@ class ComplianceOrchestrator:
             overall_compliance_score=overall_compliance,
             ai_security_score=ai_security_score,
             controls=controls_assessment,
-            ai_findings=ai_findings
+            ai_findings=ai_findings,
+            gemini_reasoning_prompt_func=_gemini_prompt_callback if active_api_key else None,
+            policy_analysis=policy_res,
         )
         timings["AI Debate Engine"] = round((time.time() - t0) * 1000, 2)
 
@@ -153,7 +174,8 @@ class ComplianceOrchestrator:
             ai_security_score=ai_security_score,
             verdict=verdict,
             controls=controls_assessment,
-            ai_findings=ai_findings
+            ai_findings=ai_findings,
+            policy_analysis=policy_res,
         )
         timings["CEO & Business Impact Agent"] = round((time.time() - t0) * 1000, 2)
 
@@ -165,25 +187,23 @@ class ComplianceOrchestrator:
         timings["total_pipeline"] = round((time.time() - total_start_time) * 1000, 2)
 
         # Optional Gemini Enhancement (Only if API key is provided and valid)
-        active_api_key = api_key or os.getenv("GEMINI_API_KEY", "")
         if active_api_key:
             try:
-                from google import genai
-                client = genai.Client(api_key=active_api_key)
-                prompt = (
-                    f"You are the Lead Cybersecurity Auditor for SentinelAI. Summarize the following findings in 2 short bullet points: "
-                    f"Organization: {org.name}, Verdict: {verdict}, Overall Score: {overall_compliance}%, "
-                    f"AI Security Score: {ai_security_score}%. Key Risks: {', '.join(ceo_summary.top_3_risks)}."
+                exec_prompt = (
+                    f"You are the Lead Cybersecurity Auditor for SentinelAI. Summarize the following audit findings concisely in 2 short bullet points without inventing metrics or control IDs: "
+                    f"Organization: {org.name}, Verdict: {verdict}, Overall Compliance: {overall_compliance}%, "
+                    f"AI Security Score: {ai_security_score}%, Policy Gaps: {len(policy_res.get('policy_gaps', []))}, Key Risks: {', '.join(ceo_summary.top_3_risks)}."
                 )
-                response = client.models.generate_content(
-                    model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
-                    contents=prompt,
-                )
-                if response and response.text:
-                    llm_used = True
+                gemini_text = _gemini_prompt_callback(exec_prompt)
+                if gemini_text:
+                    ceo_summary.risk_summary_plain_english = (
+                        f"{ceo_summary.risk_summary_plain_english}\n\n"
+                        f"[Gemini AI Executive Synthesis]\n{gemini_text}"
+                    )
             except Exception:
-                # Silently fallback to deterministic output
-                llm_used = False
+                # Gracefully fallback to deterministic output without failing the audit
+                pass
+        llm_used = llm_state["used"]
 
         # Calculate IEEE SPEP Defense Metrics dynamically based on active controls
         controls_dict = org.existing_controls

@@ -42,12 +42,12 @@ graph TD
     subgraph Tier 4: Knowledge Base & RAG Services
         RAG["8-Step Hybrid RAG Engine<br>(Cosine Vector + BM25 Keywords)"]
         SPEP["Secure Prompt Engineering Patterns (SPEP Framework)"]
-        M1Cat["Module 1: NIST SP 800-53 & ISO OLIR Catalogue"]
+        CtrlCat["Security Control Catalogue & ISO OLIR Crosswalk"]
         EvidChain["Unified Compliance-and-Security Evidence Chain"]
     end
 
     subgraph Tier 5: Persistence & Verification Layer
-        SQLite[("SQLite 7-Table Relational Schema<br>+ security_logs SIEM Trail")]
+        SQLite[("SQLite Relational Schema<br>+ security_logs SIEM Trail")]
         Hasher["SHA-256 Cryptographic Hash Engine"]
     end
 
@@ -55,7 +55,7 @@ graph TD
     RoleRouter --> FastAPI
     FastAPI --> Orch
     Orch --> PolicyAgent --> CompAgent --> RedAgent --> BlueAgent --> JudgeAgent --> Debate --> DecisionAgent --> RiskAgent --> ForecastAgent --> RoadmapAgent --> MemoryAgent --> CEOAgent --> ReportAgent
-    CompAgent -.-> M1Cat
+    CompAgent -.-> CtrlCat
     RedAgent -.-> SPEP
     Debate -.-> EvidChain
     Orch --> RAG

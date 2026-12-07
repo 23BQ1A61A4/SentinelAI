@@ -15,8 +15,8 @@ if %errorlevel% neq 0 (
     set PYCMD=py
 )
 
-echo [1/3] Running Module 1 Integrity Validator...
-%PYCMD% modules/m1_control_catalogue/validator.py
+echo [1/3] Running Security Control Catalogue Integrity Validator...
+%PYCMD% modules/security_control_catalogue/validator.py
 
 echo.
 echo [2/3] Running Pytest Unit & Integration Test Suites...

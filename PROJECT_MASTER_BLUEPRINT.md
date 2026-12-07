@@ -100,53 +100,54 @@ When enterprises deploy AI chatbots (e.g., Banking customer assistants, Healthca
 | **`backend/app/services/`** | Business logic services: `rag_service.py` (8-step hybrid RAG), `hasher.py` (SHA-256 hash generation), and `excel_generator.py` (openpyxl report builder). |
 | **`backend/app/data/`** | Pre-loaded data: `dummy_organizations.py` (4 enterprise baselines), `spep_framework.py` (IEEE SPEP defenses), and `innovative_modules.py` (evidence chain & benchmarks). |
 
-### 📚 `modules/m1_control_catalogue/` (Module 1 - 100% Completed Deliverable)
+### 📚 `modules/security_control_catalogue/` (Security Control Catalogue & Threat Mapping)
 | File Name | Purpose & Usage |
 | :--- | :--- |
-| **`controls.json`** | 14 NIST SP 800-53 Rev. 5 controls across AC, IA, SI, SC, AU, and IR tailored with Generative AI guidance. |
+| **`controls.json`** | 14 NIST SP 800-53 Rev. 5 controls across AC, IA, SI, SC, AU, and IR with NIST CSF 2.0 subcategories and Generative AI guidance. |
 | **`controls.csv`** | Tabular version of the NIST control catalogue for spreadsheet viewing. |
 | **`iso_nist_mapping.csv`** | 24 official NIST OLIR crosswalk relationships mapping NIST controls to ISO/IEC 27001:2022 Annex A. |
 | **`threats.json`** | Complete AI threat taxonomy synthesizing OWASP Top 10 for LLMs (2025), MITRE ATLAS, and NIST AI 600-1. |
 | **`threat_control_mapping.json`** | Relational many-to-many evidence chain mapping each AI exploit to mitigating controls and compliance drop penalties. |
-| **`questionnaire.json`** | 13-question weighted enterprise self-assessment audit questionnaire. |
+| **`threat_control_many_to_many.csv`** | Normalized 32-edge relational CSV table connecting OWASP LLM threats to primary and secondary controls. |
+| **`questionnaire.json`** | 14-question weighted enterprise self-assessment audit questionnaire (100% control coverage). |
 | **`validator.py`** | Python referential integrity validation script verifying zero dangling keys. |
 | **`run_validator.bat`** | 1-Click double-clickable Windows validation batch runner. |
-| **`README.md`** | Comprehensive academic documentation and Viva prep for Module 1. |
+| **`README.md`** | Technical documentation for the Security Control Catalogue & Threat Mapping feature. |
 
 ### 📖 `knowledge_base/` & `data/`
 | File Name | Purpose & Usage |
 | :--- | :--- |
-| **`m1_control_catalogue_threat_taxonomy.json`** | Knowledge base file dynamically rendered in the Streamlit UI crosswalk tab. |
-| **`data/controls/`, `data/threats/`, `data/mappings/`** | Standardized mirror copies ensuring high-availability data access for all modules. |
+| **`control_catalogue_threat_taxonomy.json`** | Knowledge base file dynamically rendered in the Streamlit UI crosswalk tab. |
+| **`data/controls/`, `data/threats/`, `data/mappings/`** | Standardized mirror copies ensuring high-availability data access across the platform. |
 
 ---
 
-## ⚡ 4. How to Run & Demonstrate (Step-by-Step for Guide & Viva)
+## ⚡ 4. How to Run & Demonstrate (Step-by-Step for Review)
 
-### Step 1: Prove Module 1 Integrity
+### Step 1: Validate Control Catalogue Integrity
 1. Open File Explorer to:
-   `E:\3-2AllSub\4-1majorProject\sentinelaiMajorProject\modules\m1_control_catalogue`
-2. Double-click **`run_validator.bat`**.
-3. Point to the terminal output:
-   - 14 NIST controls loaded
-   - 10 OWASP AI threats loaded
-   - 24 ISO 27001 NIST OLIR relationships loaded
-   - **100% Validation Passed**
+   `E:\3-2AllSub\4-1majorProject\sentinelaiMajorProject\modules\security_control_catalogue`
+2. Double-click **`run_validator.bat`** (or run `py modules/security_control_catalogue/validator.py`).
+3. Verify the terminal output reports:
+   - 14 NIST controls loaded (with NIST CSF 2.0 subcategories)
+   - 10 OWASP AI threats loaded & 32 normalized M:N edges verified
+   - ISO 27001 NIST OLIR relationships loaded & 100.0% questionnaire coverage (`14/14`)
 
 ### Step 2: Launch the Full Platform
 1. In `E:\3-2AllSub\4-1majorProject\sentinelaiMajorProject`, double-click **`start_app.bat`**.
 2. Wait 3 seconds; browser automatically opens **`http://localhost:8501`**.
 
 ### Step 3: Demonstrate Role-Based Personas (Left Sidebar Switcher)
-- **Super Admin (`admin` / `admin`)**: Show user seats, SIEM security logs, and 12-agent health monitor.
-- **CISO (`ciso` / `ciso`)**: Show $5M–$12M financial liability exposure, radar chart, and download the executive PDF report.
-- **AI Engineer (`ai_engineer` / `engineer`)**: Go to **AI Security Lab**, test Prompt Injection, and show active defense detection.
-- **SOC Analyst (`soc_analyst` / `analyst`)**: Show Red Team vs Blue Team Deliberation Arena and Judge rulings.
-- **External Auditor (`auditor` / `auditor`)**: Show the read-only locked view, ground-truth evidence trail, and SHA-256 certificate validation.
+- **Super Admin (`admin` / `admin123`)**: Show user seats, SIEM security logs, and agent health monitor.
+- **CISO (`ciso` / `ciso123`)**: Show illustrative financial exposure ranges, radar chart, and download the executive PDF report.
+- **Compliance Officer (`compliance` / `comp123`)**: Show ISO/NIST standards controls and Policy Corpus & Evidence Annotation.
+- **AI Engineer (`ai_engineer` / `dev123`)**: Go to **AI Security Lab**, test Prompt Injection, and show active defense detection.
+- **SOC Analyst (`soc_analyst` / `soc123`)**: Show Red Team vs Blue Team Deliberation Arena and Judge rulings.
+- **External Auditor (`auditor` / `audit123`)**: Show the read-only locked view, ground-truth evidence trail, and SHA-256 certificate validation.
 
 ### Step 4: Push Latest Code to GitHub
 1. In `E:\3-2AllSub\4-1majorProject\sentinelaiMajorProject`, double-click **`push_to_github.bat`**.
-2. All updated files and Module 1 deliverables sync directly to `https://github.com/firose786-hub/SentinelAI`.
+2. All updated SentinelAI source and documentation files sync directly to `https://github.com/firose786-hub/SentinelAI`.
 
 ---
 

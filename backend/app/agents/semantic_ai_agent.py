@@ -7,7 +7,7 @@ from ..config import GEMINI_API_KEY, GEMINI_MODEL
 
 
 class SemanticAIAgent:
-    """Milestone 2 & 3 — Real-Time Semantic AI Code Inspector."""
+    """Real-Time Semantic AI Code Inspector."""
 
     def __init__(self, api_key: Optional[str] = None):
         self.name = "Semantic AI Inspector"
@@ -51,7 +51,7 @@ class SemanticAIAgent:
 
         key = effective_key.strip()
         system_instruction = (
-            "You are the Sentinel Deep Code Inspection Engine (Group 2 Infosys Project).\n"
+            "You are the SentinelAI Deep Code Inspection Engine.\n"
             "Inspect the provided source code thoroughly in real time for:\n"
             "1. Security Vulnerabilities (OWASP Top 10, CWE IDs, injection, embedded secrets, insecure crypto, access control, SSRF, XSS, command injection, buffer overflows, insecure deserialization).\n"
             "2. Code Quality & Logic Defects (logic bugs, unhandled exceptions, zero division, resource leaks, null/None pointer errors, infinite loops, dead code, high complexity, missing return statements).\n\n"

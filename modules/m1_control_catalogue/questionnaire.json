@@ -193,5 +193,20 @@
     },
     "evidence_required": "Incident notification procedure document with regulatory escalation matrix.",
     "regulatory_mapping": "NIST IR-6, CERT-In Directions 2022, ISO 27001 A.6.8"
+  },
+  {
+    "question_id": "Q-IR-03",
+    "control_code": "IR-5",
+    "category": "Incident Response",
+    "question": "Does the organization continuously monitor and track AI security incidents (prompt-injection spikes, token-exhaustion DoS bursts, and unauthorized PII disclosures) in real time?",
+    "options": ["Yes", "Partially", "No", "Not Applicable"],
+    "scoring_weights": {
+      "Yes": 10,
+      "Partially": 5,
+      "No": 0,
+      "Not Applicable": 10
+    },
+    "evidence_required": "SIEM incident monitoring rules, SOC alert thresholds, and telemetry retention logs.",
+    "regulatory_mapping": "NIST IR-5, ISO 27001 A.5.25, A.8.16"
   }
 ]

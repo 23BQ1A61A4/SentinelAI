@@ -12,11 +12,18 @@ from typing import Dict, Any, List
 
 logger = logging.getLogger(__name__)
 _ILLEGAL_XL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_FORMULA_TRIGGER_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
 
 
 def _clean_cell(val: Any) -> Any:
     if isinstance(val, str):
-        return _ILLEGAL_XL_RE.sub("", val)
+        cleaned = _ILLEGAL_XL_RE.sub("", val)
+        if cleaned and (
+            cleaned.startswith(_FORMULA_TRIGGER_PREFIXES)
+            or cleaned.lstrip(" ").startswith(("=", "+", "-", "@"))
+        ):
+            return f"'{cleaned}"
+        return cleaned
     return val
 
 
@@ -42,9 +49,9 @@ def _build_csv_fallback(audit_data: Dict[str, Any]) -> bytes:
     writer.writerow(["# Format: CSV / Excel Export"])
     writer.writerow(["Standard", "Control/Finding ID", "Title", "Category", "Status/Severity", "Score/CVSS", "Remediation"])
     for c in audit_data.get("controls_assessment") or []:
-        writer.writerow([c.get("standard"), c.get("control_id"), c.get("title"), c.get("category"), c.get("status"), c.get("score"), c.get("remediation")])
+        writer.writerow(_clean_row([c.get("standard"), c.get("control_id"), c.get("title"), c.get("category"), c.get("status"), c.get("score"), c.get("remediation")]))
     for f in audit_data.get("ai_security_findings") or []:
-        writer.writerow(["OWASP LLM", f.get("owasp_id"), f.get("title"), f.get("cwe_id"), f.get("severity"), f.get("cvss_score"), f.get("remediation_guidance")])
+        writer.writerow(_clean_row(["OWASP LLM", f.get("owasp_id"), f.get("title"), f.get("cwe_id"), f.get("severity"), f.get("cvss_score"), f.get("remediation_guidance")]))
     return out.getvalue().encode("utf-8")
 
 

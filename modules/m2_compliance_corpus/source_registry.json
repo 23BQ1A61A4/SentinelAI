@@ -1,0 +1,47 @@
+[
+  {
+    "source_id": "PUB-SANS-01",
+    "category": "public_sans_template",
+    "title": "SANS Information Security Policy Templates (Acceptable Use, Password, Access Control, Incident Response)",
+    "publisher": "SANS Institute",
+    "reference_url": "https://www.sans.org/information-security-policy/",
+    "collection_status": "external_reference_only_not_fetched",
+    "license_note": "Public reference URL registered for manual/offline ingestion; third-party template text is NOT bundled or fabricated in this repository."
+  },
+  {
+    "source_id": "PUB-UNIV-01",
+    "category": "public_university_policy",
+    "title": "Carnegie Mellon University — Information Security Policy Portal",
+    "publisher": "Carnegie Mellon University ISO",
+    "reference_url": "https://www.cmu.edu/iso/governance/policies/",
+    "collection_status": "external_reference_only_not_fetched",
+    "license_note": "Public university policy portal registered for user-supplied ingestion via POST /m2/documents/ingest or M2 UI."
+  },
+  {
+    "source_id": "PUB-UNIV-02",
+    "category": "public_university_policy",
+    "title": "Stanford University — Information Security Policies (ISO / Minimum Security Standards)",
+    "publisher": "Stanford University Information Security Office",
+    "reference_url": "https://uit.stanford.edu/guide/securitystandards",
+    "collection_status": "external_reference_only_not_fetched",
+    "license_note": "Public university standard reference registered for user-supplied ingestion."
+  },
+  {
+    "source_id": "PUB-COMP-01",
+    "category": "public_company_policy",
+    "title": "GitLab Information Security Policy & Data Classification Public Handbook",
+    "publisher": "GitLab Inc. (Public Security Handbook)",
+    "reference_url": "https://handbook.gitlab.com/handbook/security/",
+    "collection_status": "external_reference_only_not_fetched",
+    "license_note": "Public enterprise security policy reference registered for user-supplied ingestion."
+  },
+  {
+    "source_id": "PUB-COMP-02",
+    "category": "public_company_policy",
+    "title": "Mozilla Enterprise Information Security Policy Baseline",
+    "publisher": "Mozilla Corporation",
+    "reference_url": "https://infosec.mozilla.org/guidelines/",
+    "collection_status": "external_reference_only_not_fetched",
+    "license_note": "Public corporate security guideline reference registered for user-supplied ingestion."
+  }
+]

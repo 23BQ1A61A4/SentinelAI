@@ -366,7 +366,6 @@ def test_external_auditor_read_only_across_all_write_routes():
     assert client.post("/compliance/check", json=custom_org, headers=auditor_headers).status_code == 403
     assert client.post("/ai-security/test", json=custom_org, headers=auditor_headers).status_code == 403
     assert client.post("/agents/debate", json=custom_org, headers=auditor_headers).status_code == 403
-    assert client.post("/query", json={"query": "ISO 27001"}, headers=auditor_headers).status_code == 403
     assert client.post("/settings/save", json={"threshold": 0.5}, headers=auditor_headers).status_code == 403
     assert client.post("/api/validate", json={"code": "x=1"}, headers=auditor_headers).status_code == 403
     assert client.post("/api/analyze", json={"code": "x=1"}, headers=auditor_headers).status_code == 403
@@ -377,9 +376,75 @@ def test_external_auditor_read_only_across_all_write_routes():
     assert client.get("/admin/logs", headers=auditor_headers).status_code == 403
 
     # Read-only endpoints remain accessible to External Auditor
+    assert client.post("/query", json={"query": "ISO 27001"}, headers=auditor_headers).status_code == 200
     assert client.get("/organizations", headers=auditor_headers).status_code == 200
     assert client.get("/history", headers=auditor_headers).status_code == 200
     assert client.get("/api/analyses", headers=auditor_headers).status_code == 200
     assert client.get("/api/stats", headers=auditor_headers).status_code == 200
     assert client.get("/api/samples", headers=auditor_headers).status_code == 200
     assert client.get("/api/knowledge", headers=auditor_headers).status_code == 200
+
+
+def test_public_registration_restricted_to_external_auditor_and_admin_provisioning_works():
+    import uuid
+    from backend.app.services.security import reset_all_login_rate_limits
+
+    reset_all_login_rate_limits()
+    admin_headers = _login("admin", "admin123")
+    suffix = uuid.uuid4().hex[:8]
+    created_usernames = []
+
+    try:
+        for forbidden_role in ("Super Admin", "CISO", "Compliance Officer", "AI Engineer", "SOC Analyst"):
+            bad_user = f"pub_escalate_{suffix}_{forbidden_role[:3].lower()}"
+            resp = client.post(
+                "/auth/register",
+                json={
+                    "username": bad_user,
+                    "password": "SafePassword!23",
+                    "email": f"{bad_user}@example.com",
+                    "role": forbidden_role,
+                },
+            )
+            assert resp.status_code == 403, f"Self-registration unexpectedly succeeded for {forbidden_role}"
+
+        aud_user = f"pub_aud_{suffix}"
+        ok_resp = client.post(
+            "/auth/register",
+            json={
+                "username": aud_user,
+                "password": "SafePassword!23",
+                "email": f"{aud_user}@example.com",
+                "role": "External Auditor",
+            },
+        )
+        assert ok_resp.status_code == 200
+        assert ok_resp.json()["role"] == "External Auditor"
+        created_usernames.append(aud_user)
+
+        # Newly registered External Auditor cannot invoke write endpoints
+        aud_hdrs = _login(aud_user, "SafePassword!23")
+        assert client.post("/audit/org-fintech-01", headers=aud_hdrs).status_code == 403
+
+        # Super Admin retains ability to provision privileged write roles
+        priv_user = f"adm_prov_{suffix}"
+        prov_resp = client.post(
+            "/admin/users",
+            json={
+                "username": priv_user,
+                "password": "SafePassword!23",
+                "email": f"{priv_user}@sentinelai.security",
+                "role": "Compliance Officer",
+            },
+            headers=admin_headers,
+        )
+        assert prov_resp.status_code == 200
+        assert prov_resp.json()["role"] == "Compliance Officer"
+        created_usernames.append(priv_user)
+    finally:
+        if created_usernames:
+            conn = get_db_connection()
+            placeholders = ",".join("?" for _ in created_usernames)
+            conn.execute(f"DELETE FROM users WHERE username IN ({placeholders})", created_usernames)
+            conn.commit()
+            conn.close()

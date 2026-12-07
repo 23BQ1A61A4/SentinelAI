@@ -94,7 +94,8 @@ def test_download_json_and_markdown_reports(admin_headers):
 
     resp_md = client.get(f"/report/{audit_id}/markdown", headers=admin_headers)
     assert resp_md.status_code == 200
-    assert "# SentinelAI Audit Report" in resp_md.text
+    assert "# Executive AI Security & Compliance Audit Report: Apex Wealth & FinTech Global" in resp_md.text
+    assert audit_id in resp_md.text
 
 def test_custom_organization_audit(admin_headers):
     custom_profile = {

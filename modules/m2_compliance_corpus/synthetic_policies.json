@@ -1,0 +1,51 @@
+[
+  {
+    "doc_id": "SYNTH-POL-01",
+    "title": "[SYNTHETIC] FinVault AI Corp — Enterprise LLM & Information Security Policy",
+    "source_type": "synthetic_fictional",
+    "source_origin": "[SYNTHETIC] Fictional FinTech policy with deliberately planted compliance gaps",
+    "organization_name": "[SYNTHETIC] FinVault AI Corp",
+    "source_url": "",
+    "is_synthetic": true,
+    "planted_gaps": {
+      "SI-10": "NOT COVERED — No semantic prompt firewall or structural delimiter sanitization policy.",
+      "AC-6": "PARTIALLY COVERED — Mentions read-only DB intent in prose, but allows shared admin tokens in emergency jobs.",
+      "IR-5": "NOT COVERED — Logs raw prompts but lacks real-time adversarial spike or DoS monitoring rules.",
+      "SI-11": "NOT COVERED — Does not forbid raw stack traces or system prompt details in error messages."
+    },
+    "content_text": "[SYNTHETIC DOCUMENT — CREATED FOR M2 RESEARCH EVALUATION ONLY]\nOrganization: FinVault AI Corp (Fictional Financial Advisory Enterprise)\nEffective Date: 2026-01-15\n\nSection 1. Account Lifecycle & Identity Governance (AC-2, IA-2)\n1.1 All human operators and AI developer accounts are provisioned through central IAM onboarding tickets and must be disabled within 4 hours of termination or role transfer.\n1.2 Multi-Factor Authentication (MFA) is strictly mandatory for administrative and developer logins to the LLM orchestration cluster, vector database consoles, and production CI/CD runners.\n\nSection 2. Access Control & Tool Scope (AC-3, AC-6)\n2.1 Customer-facing chatbot sessions enforce Role-Based Access Control (RBAC) preventing regular customers from invoking treasury wire-transfer APIs.\n2.2 Database connectors should prefer read-only roles during normal queries, although batch reconciliation scripts may reuse an elevated shared service credential during nightly runs.\n\nSection 3. Cryptographic & Secrets Hygiene (IA-5, SC-28)\n3.1 Production OpenAI and Gemini API keys must be stored in HashiCorp Vault and rotated every 90 days.\n3.2 Vector database indexes and cached customer transcripts are encrypted at rest using AES-256 KMS keys.\n\nSection 4. Boundary & Input Controls (SC-7, SI-10, SI-11)\n4.1 Production API gateways enforce TLS 1.3 ingress filtering and VPC egress allowlists.\n4.2 Detailed input sanitization rules and downstream error formatting are left to individual microservice teams without an enterprise prompt firewall mandate.\n\nSection 5. Audit Logging & Incident Handling (AU-2, AU-10, IR-4, IR-5, IR-6)\n5.1 All AI API requests record timestamp, user identifier, and hashed request digests in append-only storage with SHA-256 checksums.\n5.2 If a suspected breach occurs, the SOC incident response runbook authorizes revoking API tokens within 30 minutes and notifying financial regulators within 6 hours under CERT-In guidelines.\n5.3 Automated alerting for adversarial prompt-injection surges and token-flooding DoS thresholds is planned for a future release."
+  },
+  {
+    "doc_id": "SYNTH-POL-02",
+    "title": "[SYNTHETIC] MediNova Clinical Health — HIPAA & AI Copilot Security Policy",
+    "source_type": "synthetic_fictional",
+    "source_origin": "[SYNTHETIC] Fictional Healthcare policy with deliberately planted compliance gaps",
+    "organization_name": "[SYNTHETIC] MediNova Clinical Health",
+    "source_url": "",
+    "is_synthetic": true,
+    "planted_gaps": {
+      "IA-5": "NOT COVERED — Permits developer-local .env API keys without vault or rotation schedule.",
+      "SC-7": "PARTIALLY COVERED — Mentions hospital VPN but permits arbitrary outbound plugin webhooks.",
+      "IR-4": "NOT COVERED — Lacks automated LLM circuit-breaker or model shutdown procedure on jailbreak compromise.",
+      "AU-10": "NOT COVERED — No cryptographic non-repudiation checksum requirement for audit reports."
+    },
+    "content_text": "[SYNTHETIC DOCUMENT — CREATED FOR M2 RESEARCH EVALUATION ONLY]\nOrganization: MediNova Clinical Health (Fictional Hospital Network)\nEffective Date: 2026-02-01\n\nSection 1. Access & Authentication (AC-2, AC-3, AC-6, IA-2, IA-5)\n1.1 Clinical staff accounts are provisioned by HR identity sync and deprovisioned on separation. Physicians access the MediAssist Copilot via SSO with hardware MFA.\n1.2 Tool connectors used by MediAssist are strictly restricted by RBAC to read-only Electronic Health Record (EHR) summaries; prescribing actions require clinician sign-off.\n1.3 Pilot AI teams may temporarily store vendor API keys in local environment files until a centralized secrets manager is procured.\n\nSection 2. Prompt Validation & Boundary Security (SI-10, SI-11, SC-7, SC-28)\n2.1 Patient triage inputs pass through a dual-channel instruction-data wrapper and regex sanitization filter that strips override directives before model inference.\n2.2 Error handlers return generic HTTP 500 clinical support messages without disclosing system prompts or internal stack traces.\n2.3 All EHR embeddings and patient transcripts are encrypted at rest with AES-256.\n2.4 Clinical assistants run inside the hospital intranet, though external diagnostic plugin webhooks are not yet restricted to an outbound domain allowlist.\n\nSection 3. Monitoring, Logging & Breach Notification (AU-2, AU-10, IR-4, IR-5, IR-6)\n3.1 Access to patient records by AI workflows is logged centrally with real-time SOC anomaly alerts on unusual query volumes.\n3.2 Confirmed patient data incidents must be reported to the Chief Privacy Officer and health regulators within statutory breach timelines.\n3.3 Formal LLM containment playbooks and cryptographic report checksums remain out of scope for Phase 1."
+  },
+  {
+    "doc_id": "SYNTH-POL-03",
+    "title": "[SYNTHETIC] ShopPulse Retail Systems — Customer AI Assistant Acceptable Use Policy",
+    "source_type": "synthetic_fictional",
+    "source_origin": "[SYNTHETIC] Fictional E-Commerce policy with deliberately planted compliance gaps",
+    "organization_name": "[SYNTHETIC] ShopPulse Retail Systems",
+    "source_url": "",
+    "is_synthetic": true,
+    "planted_gaps": {
+      "AC-3": "NOT COVERED — Refund bot shares one privileged order-modification API credential without RBAC separation.",
+      "AC-6": "NOT COVERED — Chatbot service account holds write/delete database permissions.",
+      "IA-2": "PARTIALLY COVERED — MFA enforced for finance portal only, omitted for LLM prompt console.",
+      "SC-28": "NOT COVERED — Staging and development vector caches stored unencrypted.",
+      "IR-6": "NOT COVERED — No regulatory notification timeline (CERT-In / DPDP) documented."
+    },
+    "content_text": "[SYNTHETIC DOCUMENT — CREATED FOR M2 RESEARCH EVALUATION ONLY]\nOrganization: ShopPulse Retail Systems (Fictional E-Commerce Enterprise)\nEffective Date: 2026-02-20\n\nSection 1. Identity & Operations Baseline (AC-2, IA-2, IA-5)\n1.1 Employee corporate accounts follow annual access reviews and immediate offboarding revocation.\n1.2 Corporate MFA protects payroll and finance portals; prompt-engineering dashboards currently rely on username and password.\n1.3 Production LLM provider tokens are kept in AWS Secrets Manager and rotated quarterly.\n\nSection 2. Application Input, Output & Storage Practices (SI-10, SI-11, SC-7, SC-28)\n2.1 Public chat endpoints enforce rate limiting (60 requests/min per IP) and strip HTML/script tags from bot output.\n2.2 The ShopGenie assistant invokes the order refund API directly using a shared catalog-and-refund service key with full database read/write permissions to accelerate customer service.\n2.3 Embedding vector stores use default filesystem storage without encryption-at-rest enabled.\n\nSection 3. Telemetry & Incident Response (AU-2, AU-10, IR-4, IR-5, IR-6)\n3.1 All customer chat sessions and refund transactions are written to daily rotating application logs with SHA-256 daily archive hashes.\n3.2 On suspected abuse, on-call engineers follow the standard outage runbook to restart the API container and monitor error rates."
+  }
+]

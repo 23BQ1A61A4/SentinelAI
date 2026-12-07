@@ -94,3 +94,66 @@ def test_compliance_audit_persistence():
     deleted = delete_compliance_audit(record.audit_id)
     assert deleted is True
     assert get_compliance_audit(record.audit_id) is None
+
+
+def test_delete_compliance_audit_cleans_children_and_preserves_unrelated():
+    from backend.app.database import get_db_connection, get_evidence_records
+
+    org_target = get_organization_by_id("org-fintech-01")
+    org_keep = get_organization_by_id("org-health-02")
+    orchestrator = ComplianceOrchestrator()
+
+    rec_target = orchestrator.run_full_audit(org=org_target)
+    rec_keep = orchestrator.run_full_audit(org=org_keep)
+    save_compliance_audit(rec_target)
+    save_compliance_audit(rec_keep)
+
+    # Seed child rows in tables not populated directly by save_compliance_audit (risks & reports)
+    # plus standalone scenario evidence to verify unrelated records remain untouched.
+    conn = get_db_connection()
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        for rec in (rec_target, rec_keep):
+            conn.execute(
+                "INSERT INTO risks (audit_id, risk_type, cvss_score, severity, business_impact, financial_exposure, downtime_hours) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (rec.audit_id, "Prompt Injection", 8.8, "High", "Unauthorized Data Access", "$5M", 12.0),
+            )
+            conn.execute(
+                "INSERT INTO reports (audit_id, report_type, file_path, sha256_hash) VALUES (?, ?, ?, ?)",
+                (rec.audit_id, "PDF", f"/tmp/{rec.audit_id}.pdf", f"hash-{rec.audit_id}"),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert delete_compliance_audit(rec_target.audit_id) is True
+    assert get_compliance_audit(rec_target.audit_id) is None
+
+    conn = get_db_connection()
+    try:
+        for tbl, col in (
+            ("audits", "id"),
+            ("compliance_audits", "audit_id"),
+            ("findings", "audit_id"),
+            ("risks", "audit_id"),
+            ("roadmap", "audit_id"),
+            ("memory", "audit_id"),
+            ("reports", "audit_id"),
+            ("evidence_chain", "audit_id"),
+        ):
+            target_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM {tbl} WHERE {col} = ?", (rec_target.audit_id,)
+            ).fetchone()[0]
+            assert target_cnt == 0, f"Expected 0 rows in {tbl} for deleted audit, found {target_cnt}"
+
+            keep_cnt = conn.execute(
+                f"SELECT COUNT(*) FROM {tbl} WHERE {col} = ?", (rec_keep.audit_id,)
+            ).fetchone()[0]
+            assert keep_cnt >= 1, f"Expected unrelated rows in {tbl} for {rec_keep.audit_id} to be preserved"
+    finally:
+        conn.close()
+
+    assert get_evidence_records(audit_id=rec_target.audit_id) == []
+    assert delete_compliance_audit(f"nonexistent-{uuid.uuid4().hex[:8]}") is False
+    # Clean up second test audit
+    assert delete_compliance_audit(rec_keep.audit_id) is True

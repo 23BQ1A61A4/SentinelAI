@@ -1,5 +1,5 @@
 """
-SentinelAI - Module 1 (M1) Catalogue & Crosswalk Unit Tests
+SentinelAI - Security Control Catalogue & Threat Mapping Unit Tests
 Tests referential integrity, JSON schema validity, and NIST OLIR crosswalk completeness.
 """
 
@@ -9,13 +9,12 @@ import csv
 from pathlib import Path
 
 @pytest.fixture(scope="module")
-def m1_dir():
-    # Base directory for Module 1
+def catalogue_dir():
     root = Path(__file__).resolve().parent.parent.parent
     return root / "modules" / "m1_control_catalogue"
 
-def test_controls_json_schema(m1_dir):
-    path = m1_dir / "controls.json"
+def test_controls_json_schema(catalogue_dir):
+    path = catalogue_dir / "controls.json"
     assert path.exists(), "controls.json is missing"
     with open(path, "r", encoding="utf-8") as f:
         controls = json.load(f)
@@ -29,8 +28,8 @@ def test_controls_json_schema(m1_dir):
         assert "criticality" in c
         assert "llm_specific_guidance" in c
 
-def test_threats_json_schema(m1_dir):
-    path = m1_dir / "threats.json"
+def test_threats_json_schema(catalogue_dir):
+    path = catalogue_dir / "threats.json"
     assert path.exists(), "threats.json is missing"
     with open(path, "r", encoding="utf-8") as f:
         threats = json.load(f)
@@ -42,10 +41,10 @@ def test_threats_json_schema(m1_dir):
         assert "severity" in t
         assert "cvss_score" in t
 
-def test_threat_control_mapping_integrity(m1_dir):
-    controls_path = m1_dir / "controls.json"
-    threats_path = m1_dir / "threats.json"
-    mapping_path = m1_dir / "threat_control_mapping.json"
+def test_threat_control_mapping_integrity(catalogue_dir):
+    controls_path = catalogue_dir / "controls.json"
+    threats_path = catalogue_dir / "threats.json"
+    mapping_path = catalogue_dir / "threat_control_mapping.json"
 
     with open(controls_path, "r", encoding="utf-8") as f:
         controls = json.load(f)
@@ -63,8 +62,8 @@ def test_threat_control_mapping_integrity(m1_dir):
         for c_id in m.get("primary_nist_controls", []):
             assert c_id in control_ids, f"Control ID {c_id} in mapping does not exist in controls.json"
 
-def test_iso_nist_mapping_crosswalk(m1_dir):
-    path = m1_dir / "iso_nist_mapping.csv"
+def test_iso_nist_mapping_crosswalk(catalogue_dir):
+    path = catalogue_dir / "iso_nist_mapping.csv"
     assert path.exists()
     with open(path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
@@ -75,8 +74,8 @@ def test_iso_nist_mapping_crosswalk(m1_dir):
         assert "iso_27001_control" in r
         assert "mapping_relationship" in r
 
-def test_questionnaire_weights(m1_dir):
-    path = m1_dir / "questionnaire.json"
+def test_questionnaire_weights(catalogue_dir):
+    path = catalogue_dir / "questionnaire.json"
     assert path.exists()
     with open(path, "r", encoding="utf-8") as f:
         questions = json.load(f)

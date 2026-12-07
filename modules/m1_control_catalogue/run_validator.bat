@@ -1,10 +1,10 @@
 @echo off
 cd /d "%~dp0"
-title SentinelAI - Module 1 (M1) Catalogue Validator
+title SentinelAI - Control Catalogue & Threat Mapping Validator
 color 0a
 
 echo =====================================================================
-echo       RUNNING SENTINELAI M1 CONTROL CATALOGUE VALIDATION
+echo      RUNNING SENTINELAI CONTROL CATALOGUE & THREAT VALIDATION
 echo =====================================================================
 echo Current Directory: %CD%
 echo.

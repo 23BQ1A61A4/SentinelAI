@@ -138,3 +138,54 @@ def test_memory_agent(sample_org):
         current_findings=[]
     )
     assert comparison.has_previous_audit is False
+
+
+def test_policy_agent_evaluates_policy_documents(sample_org):
+    agent = PolicyAgent()
+    empty_org = sample_org.model_copy(update={"policy_documents": {}})
+    rich_org = sample_org.model_copy(update={
+        "policy_documents": {
+            "ai_security": "Enforce prompt injection firewall, DLP PII redaction, RBAC with MFA, incident breach escalation, human review governance, and ISO/NIST alignment."
+        }
+    })
+    res_empty = agent.analyze_policies(empty_org)
+    res_rich = agent.analyze_policies(rich_org)
+
+    assert res_empty["document_count"] == 0
+    assert res_empty["document_coverage_percent"] == 0.0
+    assert any("No formal security or AI governance policy documents" in g for g in res_empty["policy_gaps"])
+    assert res_rich["document_count"] == 1
+    assert res_rich["document_coverage_percent"] > res_empty["document_coverage_percent"]
+    assert res_rich["policy_coverage_percent"] > res_empty["policy_coverage_percent"]
+
+
+def test_debate_engine_uses_gemini_callback_and_falls_back(sample_org):
+    assessments, _, _, comp_s = ComplianceAgent().evaluate_compliance(sample_org)
+    red = RedTeamAgent().execute_simulated_attacks(sample_org)
+    blue = BlueTeamAgent().analyze_defenses(sample_org, red)
+    findings, sec_s = JudgeAgent().adjudicate_findings(blue)
+
+    debate = AIDebateEngine()
+    res_with_cb = debate.conduct_debate(
+        org=sample_org,
+        overall_compliance_score=comp_s,
+        ai_security_score=sec_s,
+        controls=assessments,
+        ai_findings=findings,
+        gemini_reasoning_prompt_func=lambda _p: "Verified multi-layer defense gaps require P1 prompt firewall.",
+    )
+    assert "[Gemini Arbiter Note]" in res_with_cb.verdict_rationale
+    assert "P1 prompt firewall" in res_with_cb.judge_ruling
+
+    def _boom(_p):
+        raise RuntimeError("Simulated API outage")
+
+    res_fallback = debate.conduct_debate(
+        org=sample_org,
+        overall_compliance_score=comp_s,
+        ai_security_score=sec_s,
+        controls=assessments,
+        ai_findings=findings,
+        gemini_reasoning_prompt_func=_boom,
+    )
+    assert res_fallback.verdict == res_with_cb.verdict

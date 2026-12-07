@@ -13,8 +13,11 @@ plus legacy tables for backward compatibility.
 
 from datetime import datetime, timezone
 import json
+import logging
 import sqlite3
 from typing import List, Optional, Dict, Any
+
+_logger = logging.getLogger(__name__)
 from .config import DATABASE_PATH
 from .data.judge_eval_dataset import JUDGE_EVALUATION_CASES
 from .models.schemas import AnalysisRecord
@@ -48,6 +51,245 @@ def get_db_connection() -> sqlite3.Connection:
     conn = sqlite3.connect(DATABASE_PATH)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def _ensure_compliance_foreign_keys(conn: sqlite3.Connection) -> None:
+    """
+    Rebuilds pre-existing compliance_annotations / compliance_adjudications tables inside a
+    transaction to add FOREIGN KEY (doc_id) constraints only when zero orphan doc_id rows exist.
+    Orphan rows are never deleted silently; they are logged and reported cleanly instead.
+    """
+    specs = (
+        (
+            "compliance_annotations",
+            "idx_compliance_annotations_doc_ctrl",
+            "doc_id, control_code, annotator_slot",
+            """
+            CREATE TABLE compliance_annotations__fk_rebuild (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id TEXT NOT NULL,
+                control_code TEXT NOT NULL,
+                annotator_slot TEXT NOT NULL,
+                annotator_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                evidence_span TEXT NOT NULL,
+                notes TEXT DEFAULT '',
+                submitted_at TEXT NOT NULL,
+                UNIQUE(doc_id, control_code, annotator_slot),
+                FOREIGN KEY (doc_id) REFERENCES compliance_policy_documents(doc_id) ON DELETE RESTRICT
+            )
+            """,
+            "id, doc_id, control_code, annotator_slot, annotator_id, label, evidence_span, notes, submitted_at",
+        ),
+        (
+            "compliance_adjudications",
+            "idx_compliance_adjudications_doc_ctrl",
+            "doc_id, control_code",
+            """
+            CREATE TABLE compliance_adjudications__fk_rebuild (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                doc_id TEXT NOT NULL,
+                control_code TEXT NOT NULL,
+                annotator_1_label TEXT NOT NULL,
+                annotator_2_label TEXT NOT NULL,
+                final_label TEXT NOT NULL,
+                final_evidence_span TEXT NOT NULL,
+                adjudicator_username TEXT NOT NULL,
+                rationale TEXT DEFAULT '',
+                adjudicated_at TEXT NOT NULL,
+                UNIQUE(doc_id, control_code),
+                FOREIGN KEY (doc_id) REFERENCES compliance_policy_documents(doc_id) ON DELETE RESTRICT
+            )
+            """,
+            "id, doc_id, control_code, annotator_1_label, annotator_2_label, final_label, final_evidence_span, adjudicator_username, rationale, adjudicated_at",
+        ),
+    )
+
+    cursor = conn.cursor()
+    for tbl_name, idx_name, idx_cols, create_tmp_sql, col_list in specs:
+        cursor.execute(f"PRAGMA foreign_key_list({tbl_name})")
+        fk_rows = cursor.fetchall()
+        has_doc_fk = any(str(r["table"]) == "compliance_policy_documents" and str(r["from"]) == "doc_id" for r in fk_rows)
+        if has_doc_fk:
+            continue
+
+        cursor.execute(
+            f"""
+            SELECT DISTINCT doc_id FROM {tbl_name}
+            WHERE doc_id NOT IN (SELECT doc_id FROM compliance_policy_documents)
+            """
+        )
+        orphans = [str(r["doc_id"]) for r in cursor.fetchall()]
+        if orphans:
+            _logger.warning(
+                "Skipping FK rebuild on %s because %d orphan doc_id(s) exist (preserved without deletion): %s",
+                tbl_name,
+                len(orphans),
+                orphans,
+            )
+            continue
+
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute(f"DROP TABLE IF EXISTS {tbl_name}__fk_rebuild")
+            conn.execute(create_tmp_sql)
+            conn.execute(
+                f"INSERT INTO {tbl_name}__fk_rebuild ({col_list}) SELECT {col_list} FROM {tbl_name}"
+            )
+            conn.execute(f"DROP TABLE {tbl_name}")
+            conn.execute(f"ALTER TABLE {tbl_name}__fk_rebuild RENAME TO {tbl_name}")
+            conn.execute(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl_name} ({idx_cols})")
+            fk_violations = conn.execute(f"PRAGMA foreign_key_check({tbl_name})").fetchall()
+            if fk_violations:
+                raise sqlite3.IntegrityError(f"Foreign key check failed for {tbl_name}: {len(fk_violations)} violation(s)")
+            conn.commit()
+        except Exception as exc:
+            conn.rollback()
+            _logger.exception("Failed transactional FK rebuild for %s: %s", tbl_name, exc)
+            raise
+
+
+def _run_legacy_m2_to_compliance_migration(conn: sqlite3.Connection) -> None:
+    """
+    Performs an idempotent one-time transactional migration from legacy m2_* tables
+    to compliance_* tables, inspecting legacy columns safely and preserving legacy tables.
+    """
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM schema_migrations WHERE migration_id = 'compliance_corpus_m2_v1'")
+    if cursor.fetchone():
+        return
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    # (legacy_table, target_table, required_cols, ordered_target_cols_and_fallbacks)
+    table_specs = (
+        (
+            "m2_policy_documents",
+            "compliance_policy_documents",
+            ("doc_id", "title", "content_text"),
+            (
+                ("doc_id", None),
+                ("title", None),
+                ("source_type", "'public_company_policy'"),
+                ("source_origin", "'legacy_migration'"),
+                ("organization_name", "'Legacy Organization'"),
+                ("source_url", "''"),
+                ("is_synthetic", "0"),
+                ("content_text", None),
+                ("planted_gaps_json", "'{}'"),
+                ("created_by", "'legacy_migration'"),
+                ("created_at", f"'{now_iso}'"),
+            ),
+        ),
+        (
+            "m2_annotations",
+            "compliance_annotations",
+            ("doc_id", "control_code", "annotator_slot", "annotator_id", "label", "evidence_span"),
+            (
+                ("doc_id", None),
+                ("control_code", None),
+                ("annotator_slot", None),
+                ("annotator_id", None),
+                ("label", None),
+                ("evidence_span", None),
+                ("notes", "''"),
+                ("submitted_at", f"'{now_iso}'"),
+            ),
+        ),
+        (
+            "m2_adjudications",
+            "compliance_adjudications",
+            ("doc_id", "control_code", "annotator_1_label", "annotator_2_label", "final_label", "final_evidence_span", "adjudicator_username"),
+            (
+                ("doc_id", None),
+                ("control_code", None),
+                ("annotator_1_label", None),
+                ("annotator_2_label", None),
+                ("final_label", None),
+                ("final_evidence_span", None),
+                ("adjudicator_username", None),
+                ("rationale", "''"),
+                ("adjudicated_at", f"'{now_iso}'"),
+            ),
+        ),
+    )
+
+    migrated_summary: List[str] = []
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        tx_cur = conn.cursor()
+        for legacy_tbl, target_tbl, required_cols, col_defs in table_specs:
+            tx_cur.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                (legacy_tbl,),
+            )
+            if not tx_cur.fetchone():
+                continue
+
+            tx_cur.execute(f"PRAGMA table_info({legacy_tbl})")
+            existing_cols = {str(r["name"]) for r in tx_cur.fetchall()}
+            missing_required = [col for col in required_cols if col not in existing_cols]
+            if missing_required:
+                raise ValueError(
+                    f"Legacy table '{legacy_tbl}' missing required columns for migration: {missing_required}"
+                )
+
+            target_col_names = [col for col, _ in col_defs]
+            select_exprs = [
+                col if col in existing_cols else f"{fallback} AS {col}"
+                for col, fallback in col_defs
+            ]
+            sql = (
+                f"INSERT OR IGNORE INTO {target_tbl} ({', '.join(target_col_names)}) "
+                f"SELECT {', '.join(select_exprs)} FROM {legacy_tbl}"
+            )
+            tx_cur.execute(sql)
+            migrated_summary.append(f"{legacy_tbl}->{target_tbl}:{tx_cur.rowcount}")
+
+        tx_cur.execute(
+            "INSERT INTO schema_migrations (migration_id, applied_at, details) VALUES (?, ?, ?)",
+            ("compliance_corpus_m2_v1", now_iso, "; ".join(migrated_summary) or "No legacy m2_* tables present"),
+        )
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        _logger.exception("Legacy m2_* to compliance_* migration rolled back: %s", exc)
+        raise RuntimeError(f"Database migration failed and rolled back safely: {exc}") from exc
+
+
+def get_compliance_integrity_status() -> Dict[str, Any]:
+    """Reports applied compliance migrations, foreign-key enforcement, indexes, and any orphan rows."""
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT migration_id, applied_at, details FROM schema_migrations ORDER BY applied_at ASC")
+    migrations = [dict(r) for r in cursor.fetchall()]
+
+    fk_status: Dict[str, bool] = {}
+    orphan_doc_ids: Dict[str, List[str]] = {}
+    for tbl in ("compliance_annotations", "compliance_adjudications"):
+        cursor.execute(f"PRAGMA foreign_key_list({tbl})")
+        fk_status[tbl] = any(
+            str(r["table"]) == "compliance_policy_documents" and str(r["from"]) == "doc_id"
+            for r in cursor.fetchall()
+        )
+        cursor.execute(
+            f"SELECT DISTINCT doc_id FROM {tbl} WHERE doc_id NOT IN (SELECT doc_id FROM compliance_policy_documents)"
+        )
+        orphan_doc_ids[tbl] = [str(r["doc_id"]) for r in cursor.fetchall()]
+
+    cursor.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name LIKE 'compliance_%' ORDER BY name ASC"
+    )
+    indexes = [str(r["name"]) for r in cursor.fetchall()]
+    conn.close()
+    return {
+        "migrations": migrations,
+        "foreign_keys_active": fk_status,
+        "orphan_doc_ids": orphan_doc_ids,
+        "indexes": indexes,
+    }
 
 
 def init_db():
@@ -344,6 +586,125 @@ def init_db():
             blocked_until REAL NOT NULL DEFAULT 0.0
         )
     """)
+
+    # Schema Migration Tracking Table (idempotent one-time migrations)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            migration_id TEXT PRIMARY KEY,
+            applied_at TEXT NOT NULL,
+            details TEXT DEFAULT ''
+        )
+    """)
+
+    # Compliance Policy Corpus & Dual-Annotator Evidence Tables
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS compliance_policy_documents (
+            doc_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            source_origin TEXT NOT NULL,
+            organization_name TEXT NOT NULL,
+            source_url TEXT DEFAULT '',
+            is_synthetic INTEGER NOT NULL DEFAULT 0,
+            content_text TEXT NOT NULL,
+            planted_gaps_json TEXT DEFAULT '{}',
+            created_by TEXT NOT NULL DEFAULT 'system',
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS compliance_annotations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id TEXT NOT NULL,
+            control_code TEXT NOT NULL,
+            annotator_slot TEXT NOT NULL,
+            annotator_id TEXT NOT NULL,
+            label TEXT NOT NULL,
+            evidence_span TEXT NOT NULL,
+            notes TEXT DEFAULT '',
+            submitted_at TEXT NOT NULL,
+            UNIQUE(doc_id, control_code, annotator_slot),
+            FOREIGN KEY (doc_id) REFERENCES compliance_policy_documents(doc_id) ON DELETE RESTRICT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS compliance_adjudications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            doc_id TEXT NOT NULL,
+            control_code TEXT NOT NULL,
+            annotator_1_label TEXT NOT NULL,
+            annotator_2_label TEXT NOT NULL,
+            final_label TEXT NOT NULL,
+            final_evidence_span TEXT NOT NULL,
+            adjudicator_username TEXT NOT NULL,
+            rationale TEXT DEFAULT '',
+            adjudicated_at TEXT NOT NULL,
+            UNIQUE(doc_id, control_code),
+            FOREIGN KEY (doc_id) REFERENCES compliance_policy_documents(doc_id) ON DELETE RESTRICT
+        )
+    """)
+
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_compliance_policy_docs_sort
+        ON compliance_policy_documents (is_synthetic, created_at, doc_id)
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_compliance_annotations_doc_ctrl
+        ON compliance_annotations (doc_id, control_code, annotator_slot)
+    """)
+    cursor.execute("""
+        CREATE INDEX IF NOT EXISTS idx_compliance_adjudications_doc_ctrl
+        ON compliance_adjudications (doc_id, control_code)
+    """)
+
+    conn.commit()
+
+    # Safely add FOREIGN KEY constraints if compliance_* tables existed without them
+    _ensure_compliance_foreign_keys(conn)
+
+    # One-time transactional migration from legacy m2_* tables (never re-runs or resurrects deleted rows)
+    _run_legacy_m2_to_compliance_migration(conn)
+
+    # One-time synthetic policy seeding (never overwrites or resurrects manually removed rows)
+    cursor = conn.cursor()
+    cursor.execute("SELECT 1 FROM schema_migrations WHERE migration_id = 'compliance_synthetic_seed_v1'")
+    if not cursor.fetchone():
+        try:
+            from modules.compliance_policy_management.service import load_synthetic_policies, utc_now_iso
+            synthetic_list = load_synthetic_policies()
+        except Exception as exc:
+            _logger.warning("Skipping synthetic compliance policy seeding (module unavailable): %s", exc)
+            synthetic_list = []
+
+        if synthetic_list:
+            seed_now = utc_now_iso()
+            for pol in synthetic_list:
+                cursor.execute("""
+                    INSERT OR IGNORE INTO compliance_policy_documents (
+                        doc_id, title, source_type, source_origin, organization_name,
+                        source_url, is_synthetic, content_text, planted_gaps_json,
+                        created_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    pol["doc_id"],
+                    pol["title"],
+                    pol.get("source_type", "synthetic_fictional"),
+                    pol.get("source_origin", "[SYNTHETIC]"),
+                    pol.get("organization_name", "[SYNTHETIC] Fictional Enterprise"),
+                    pol.get("source_url", ""),
+                    1 if pol.get("is_synthetic", True) else 0,
+                    pol["content_text"],
+                    json.dumps(pol.get("planted_gaps", {})),
+                    "system_seed_synthetic",
+                    seed_now,
+                ))
+            cursor.execute(
+                "INSERT INTO schema_migrations (migration_id, applied_at, details) VALUES (?, ?, ?)",
+                ("compliance_synthetic_seed_v1", seed_now, f"Seeded {len(synthetic_list)} synthetic compliance policies"),
+            )
+            conn.commit()
 
     # Seed provisional 32-case benchmark safely without overwriting human annotations
     for item in JUDGE_EVALUATION_CASES:
@@ -897,19 +1258,27 @@ def get_compliance_audits_for_org(organization_id: str) -> List[AuditRecord]:
 def delete_compliance_audit(audit_id: str) -> bool:
     init_db()
     conn = get_db_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM compliance_audits WHERE audit_id = ?", (audit_id,))
-    deleted_primary = cursor.rowcount > 0
-    cursor.execute("DELETE FROM audits WHERE id = ?", (audit_id,))
-    deleted_relational = cursor.rowcount > 0
-    cursor.execute("DELETE FROM findings WHERE audit_id = ?", (audit_id,))
-    cursor.execute("DELETE FROM risks WHERE audit_id = ?", (audit_id,))
-    cursor.execute("DELETE FROM roadmap WHERE audit_id = ?", (audit_id,))
-    cursor.execute("DELETE FROM memory WHERE audit_id = ?", (audit_id,))
-    cursor.execute("DELETE FROM evidence_chain WHERE audit_id = ?", (audit_id,))
-    conn.commit()
-    conn.close()
-    return deleted_primary or deleted_relational
+    try:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("BEGIN IMMEDIATE")
+        cursor = conn.cursor()
+
+        # Delete all child rows before removing parent audit rows
+        for child_table in ("findings", "risks", "roadmap", "memory", "reports", "evidence_chain"):
+            cursor.execute(f"DELETE FROM {child_table} WHERE audit_id = ?", (audit_id,))
+
+        cursor.execute("DELETE FROM audits WHERE id = ?", (audit_id,))
+        deleted_relational = cursor.rowcount > 0
+        cursor.execute("DELETE FROM compliance_audits WHERE audit_id = ?", (audit_id,))
+        deleted_primary = cursor.rowcount > 0
+
+        conn.commit()
+        return deleted_primary or deleted_relational
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 # ---------------- Unified Evidence Chain & Scenario Operations ----------------
@@ -1297,6 +1666,9 @@ def get_system_health_status() -> Dict[str, Any]:
             "adaptive_red_team_runs",
             "security_logs",
             "analyses",
+            "compliance_policy_documents",
+            "compliance_annotations",
+            "compliance_adjudications",
         )
         counts: Dict[str, int] = {}
         for tbl in tables:
@@ -1307,3 +1679,234 @@ def get_system_health_status() -> Dict[str, Any]:
         return {"connected": True, "database": "SQLite", "table_counts": counts}
     except Exception as exc:
         return {"connected": False, "database": "SQLite", "error": type(exc).__name__, "table_counts": {}}
+
+
+# ---------------- Compliance Policy Corpus & Annotation Operations ----------------
+
+def list_compliance_documents() -> List[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM compliance_policy_documents ORDER BY is_synthetic ASC, created_at DESC, doc_id ASC")
+    rows = cursor.fetchall()
+    conn.close()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        item = dict(r)
+        item["is_synthetic"] = bool(item.get("is_synthetic", 0))
+        try:
+            item["planted_gaps"] = json.loads(item.get("planted_gaps_json") or "{}")
+        except Exception:
+            item["planted_gaps"] = {}
+        out.append(item)
+    return out
+
+
+def get_compliance_document(doc_id: str) -> Optional[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute("SELECT * FROM compliance_policy_documents WHERE doc_id = ?", (doc_id,))
+    r = cursor.fetchone()
+    conn.close()
+    if not r:
+        return None
+    item = dict(r)
+    item["is_synthetic"] = bool(item.get("is_synthetic", 0))
+    try:
+        item["planted_gaps"] = json.loads(item.get("planted_gaps_json") or "{}")
+    except Exception:
+        item["planted_gaps"] = {}
+    return item
+
+
+def save_compliance_document(
+    doc_id: str,
+    title: str,
+    source_type: str,
+    source_origin: str,
+    organization_name: str,
+    content_text: str,
+    created_by: str,
+    source_url: str = "",
+    is_synthetic: bool = False,
+    planted_gaps: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    init_db()
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = get_db_connection()
+    conn.execute("PRAGMA foreign_keys = ON")
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO compliance_policy_documents (
+            doc_id, title, source_type, source_origin, organization_name,
+            source_url, is_synthetic, content_text, planted_gaps_json,
+            created_by, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(doc_id) DO UPDATE SET
+            title = excluded.title,
+            source_type = excluded.source_type,
+            source_origin = excluded.source_origin,
+            organization_name = excluded.organization_name,
+            source_url = excluded.source_url,
+            is_synthetic = excluded.is_synthetic,
+            content_text = excluded.content_text,
+            planted_gaps_json = excluded.planted_gaps_json,
+            created_by = excluded.created_by,
+            created_at = excluded.created_at
+    """, (
+        doc_id,
+        title,
+        source_type,
+        source_origin,
+        organization_name,
+        source_url,
+        1 if (is_synthetic or source_type == "synthetic_fictional") else 0,
+        content_text,
+        json.dumps(planted_gaps or {}),
+        created_by,
+        now_iso,
+    ))
+    conn.commit()
+    conn.close()
+    return get_compliance_document(doc_id)  # type: ignore[return-value]
+
+
+def save_compliance_annotation(
+    doc_id: str,
+    control_code: str,
+    annotator_slot: str,
+    annotator_id: str,
+    label: str,
+    evidence_span: str,
+    notes: str = "",
+) -> Dict[str, Any]:
+    init_db()
+    conn = get_db_connection()
+    conn.execute("PRAGMA foreign_keys = ON")
+    cursor = conn.cursor()
+    other_slot = "annotator_2" if annotator_slot == "annotator_1" else "annotator_1"
+    cursor.execute(
+        "SELECT annotator_id FROM compliance_annotations WHERE doc_id = ? AND control_code = ? AND annotator_slot = ?",
+        (doc_id, control_code, other_slot),
+    )
+    other_row = cursor.fetchone()
+    if other_row and str(other_row["annotator_id"]).strip().lower() == annotator_id.strip().lower():
+        conn.close()
+        raise ValueError(
+            f"Independent annotation policy violation: '{annotator_id}' already submitted {other_slot} for ({doc_id}, {control_code})."
+        )
+
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cursor.execute("""
+        INSERT INTO compliance_annotations (
+            doc_id, control_code, annotator_slot, annotator_id,
+            label, evidence_span, notes, submitted_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(doc_id, control_code, annotator_slot) DO UPDATE SET
+            annotator_id = excluded.annotator_id,
+            label = excluded.label,
+            evidence_span = excluded.evidence_span,
+            notes = excluded.notes,
+            submitted_at = excluded.submitted_at
+    """, (doc_id, control_code, annotator_slot, annotator_id, label, evidence_span, notes, now_iso))
+    cursor.execute(
+        "SELECT * FROM compliance_annotations WHERE doc_id = ? AND control_code = ? AND annotator_slot = ?",
+        (doc_id, control_code, annotator_slot),
+    )
+    saved = dict(cursor.fetchone())
+    conn.commit()
+    conn.close()
+    return saved
+
+
+def get_compliance_annotations(doc_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    if doc_id and doc_id != "All":
+        cursor.execute(
+            "SELECT * FROM compliance_annotations WHERE doc_id = ? ORDER BY doc_id ASC, control_code ASC, annotator_slot ASC",
+            (doc_id,),
+        )
+    else:
+        cursor.execute("SELECT * FROM compliance_annotations ORDER BY doc_id ASC, control_code ASC, annotator_slot ASC")
+    rows = cursor.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+def save_compliance_adjudication(
+    doc_id: str,
+    control_code: str,
+    annotator_1_label: str,
+    annotator_2_label: str,
+    final_label: str,
+    final_evidence_span: str,
+    adjudicator_username: str,
+    rationale: str = "",
+) -> Dict[str, Any]:
+    init_db()
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    conn = get_db_connection()
+    conn.execute("PRAGMA foreign_keys = ON")
+    cursor = conn.cursor()
+    cursor.execute("""
+        INSERT INTO compliance_adjudications (
+            doc_id, control_code, annotator_1_label, annotator_2_label,
+            final_label, final_evidence_span, adjudicator_username,
+            rationale, adjudicated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(doc_id, control_code) DO UPDATE SET
+            annotator_1_label = excluded.annotator_1_label,
+            annotator_2_label = excluded.annotator_2_label,
+            final_label = excluded.final_label,
+            final_evidence_span = excluded.final_evidence_span,
+            adjudicator_username = excluded.adjudicator_username,
+            rationale = excluded.rationale,
+            adjudicated_at = excluded.adjudicated_at
+    """, (
+        doc_id,
+        control_code,
+        annotator_1_label,
+        annotator_2_label,
+        final_label,
+        final_evidence_span,
+        adjudicator_username,
+        rationale,
+        now_iso,
+    ))
+    cursor.execute(
+        "SELECT * FROM compliance_adjudications WHERE doc_id = ? AND control_code = ?",
+        (doc_id, control_code),
+    )
+    saved = dict(cursor.fetchone())
+    conn.commit()
+    conn.close()
+    return saved
+
+
+def get_compliance_adjudications(doc_id: Optional[str] = None) -> List[Dict[str, Any]]:
+    init_db()
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    if doc_id and doc_id != "All":
+        cursor.execute(
+            "SELECT * FROM compliance_adjudications WHERE doc_id = ? ORDER BY doc_id ASC, control_code ASC",
+            (doc_id,),
+        )
+    else:
+        cursor.execute("SELECT * FROM compliance_adjudications ORDER BY doc_id ASC, control_code ASC")
+    rows = cursor.fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+
+# Backward-compatible Python aliases for legacy callers
+list_m2_documents = list_compliance_documents
+get_m2_document = get_compliance_document
+save_m2_document = save_compliance_document
+save_m2_annotation = save_compliance_annotation
+get_m2_annotations = get_compliance_annotations
+save_m2_adjudication = save_compliance_adjudication
+get_m2_adjudications = get_compliance_adjudications

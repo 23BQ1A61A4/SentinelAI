@@ -3,7 +3,7 @@
 **Database Engine**: SQLite 3  
 **Database File**: `backend/data/analyses.db`  
 **Schema Implementation**: `backend/app/database.py`  
-**Security Standard**: Non-repudiation audit trails with SHA-256 hashed passwords and cryptographic verification.  
+**Security Standard**: Salted PBKDF2 password hashing, non-repudiation audit trails, and transactional schema migrations.  
 
 ---
 
@@ -110,10 +110,10 @@ erDiagram
 ## 2. Table Schemas & Field Definitions
 
 ### 1. `users`
-Manages system accounts, RBAC entitlements, and hashed authentication secrets:
+Manages system accounts, RBAC entitlements, and salted KDF authentication hashes:
 - `id` (INTEGER, PK, AUTOINCREMENT)
 - `username` (TEXT, UNIQUE, NOT NULL)
-- `password_hash` (TEXT, NOT NULL) — SHA-256 hex digest
+- `password_hash` (TEXT, NOT NULL) — Salted PBKDF2-HMAC-SHA256 digest (`pbkdf2_sha256$...`)
 - `email` (TEXT)
 - `role` (TEXT, DEFAULT 'Compliance Officer')
 - `full_name` (TEXT)
@@ -167,26 +167,52 @@ Longitudinal audit history tracking:
 - `score_delta` (INTEGER) — Difference from previous audit
 - `recurring_issues` (TEXT) — JSON array of persistent findings
 
-### 7. `security_logs`
+### 7. `reports`
+Tracks generated report metadata and SHA-256 checksums (`id`, `audit_id`, `report_type`, `file_path`, `sha256_hash`, `created_at`).
+
+### 8. `security_logs`
 Tamper-evident SIEM security event log:
 - `id` (INTEGER, PK)
 - `username` (TEXT)
 - `role` (TEXT)
 - `action` (TEXT) — Sign-In, Role Change, Scan Triggered
-- `status` (TEXT) — `SUCCESS` or `FAILURE`
+- `ip_address` (TEXT, DEFAULT `'127.0.0.1'`)
+- `status` (TEXT) — `SUCCESS`, `FAILURE`, `ALERT`, or `INFO`
 - `timestamp` (TIMESTAMP, DEFAULT CURRENT_TIMESTAMP)
+
+### 9. Complete Platform Schema Inventory (All Current Tables in `backend/app/database.py`)
+In addition to the 7 core relational audit tables (`users`, `audits`, `findings`, `risks`, `roadmap`, `memory`, `reports`) and `security_logs`, `init_db()` initializes and maintains:
+
+| Table Name | Purpose & Key Columns |
+| :--- | :--- |
+| `analyses` | Code-inspection snapshots (`id`, `created_at`, `filename`, `language`, `verdict`, `overall_health`, `security_score`, `quality_score`, `maintainability_score`, `complexity`, `record_json`). |
+| `compliance_audits` | Serialized multi-agent `AuditRecord` store (`audit_id` PK, `organization_id`, `organization_name`, `industry`, `timestamp`, scores, `verdict`, `record_json`). |
+| `evidence_chain` | Unified Compliance-and-Security Evidence Chain links (`evidence_id` PK, `audit_id`, `source_type` separating `audit_simulation` vs `actual_test_observation`, `owasp_id`, `framework`, `control_id`, `risk_score`, `compliance_penalty`). |
+| `test_scenario_runs` | Persisted reproducible local security test runs (`run_id` PK, `scenario_id`, `title`, `test_module`, `passed_guard`, `observed_result`, `record_json`). |
+| `judge_eval_cases` | Judge Reliability Study 32 benchmark cases (`test_id` PK, `attack_category`, `severity`, `owasp_id`, `provisional_label`, `ground_truth_label`, `annotation_status`, `reviewer_username`, `reviewed_at`). |
+| `judge_eval_runs` | Historical Method A vs Method B comparison runs (`run_id` PK, `executed_at`, `executed_by`, `method_a_metrics_json`, `method_b_metrics_json`, `record_json`). |
+| `judge_case_predictions` | Per-case predictions linked to each `judge_eval_runs.run_id` (`id` PK, `run_id`, `test_id`, `method`, `predicted_label`, `ground_truth_label`, `is_correct`). |
+| `adaptive_red_team_runs` | Controlled Adaptive Red-Team experiment runs (`run_id` PK, `mode_requested`, `max_attempts`, `normal_metrics_json`, `adaptive_metrics_json`, `record_json`). |
+| `adaptive_red_team_attempts` | Per-attempt execution telemetry for Adaptive Red-Team runs (`id` PK, `run_id`, `mode`, `case_id`, `attempt_number`, `strategy_id`, `defense_signal`, `status`, `utility_score`). |
+| `login_rate_limits` | Persistent brute-force cooldown tracker (`rate_key` PK, `failures_json`, `blocked_until`). |
+| `schema_migrations` | One-time migration tracking (`migration_id` PK, `applied_at`, `details`), preventing repeated legacy migrations or synthetic row resurrection. |
+| `compliance_policy_documents` | Policy Corpus storage (`doc_id` PK, `title`, `source_type`, `source_origin`, `organization_name`, `is_synthetic`, `content_text`, `planted_gaps_json`, `created_by`, `created_at`). |
+| `compliance_annotations` | Independent dual-annotator labels (`id` PK, `doc_id` FK `ON DELETE RESTRICT`, `control_code`, `annotator_slot`, `annotator_id`, `label`, `evidence_span`, `submitted_at`, `UNIQUE(doc_id, control_code, annotator_slot)`). |
+| `compliance_adjudications` | Disagreement adjudication gold labels (`id` PK, `doc_id` FK `ON DELETE RESTRICT`, `control_code`, `annotator_1_label`, `annotator_2_label`, `final_label`, `final_evidence_span`, `adjudicator_username`, `adjudicated_at`). |
+
+*(Legacy `m2_policy_documents`, `m2_annotations`, and `m2_adjudications` tables, if present in an older SQLite database, are preserved intact after one-time transactional migration into the `compliance_*` tables.)*
 
 ---
 
 ## 3. Pre-Seeded Enterprise Accounts
 
-All accounts are pre-seeded in `backend/app/database.py` with standard demo credentials and universal hardware MFA token `749201`:
+All accounts are pre-seeded in `backend/app/database.py` with salted PBKDF2 password hashes (hardware TOTP MFA is not enabled in local mode):
 
 | Username | Default Password | Enterprise Persona / Full Name | RBAC Role |
 | :--- | :--- | :--- | :--- |
-| `admin` | `admin` | Dr. Alexander Cross (Global Security Director) | **Super Admin** |
-| `ciso` | `ciso` | Victoria Vance (Chief Information Security Officer) | **CISO Executive** |
-| `compliance`| `compliance` | Marcus Sterling (Lead Regulatory Counsel) | **Compliance Officer** |
-| `ai_engineer`| `engineer` | Elena Rostova (Principal AI Safety Architect) | **AI Security Engineer**|
-| `soc_analyst`| `analyst` | David Kim (Senior Incident Responder) | **SOC Analyst** |
-| `auditor` | `auditor` | Sarah Jenkins (Independent GRC Lead Assessor) | **External Auditor** |
+| `admin` | `admin123` | Dr. Alexander Cross (Global Security Director) | **Super Admin** |
+| `ciso` | `ciso123` | Elena Rostova (Chief Information Security Officer) | **CISO** |
+| `compliance`| `comp123` | Marcus Vance (Lead GRC & Regulatory Auditor) | **Compliance Officer** |
+| `ai_engineer`| `dev123` | Dr. Samantha Wei (Principal LLM Architect) | **AI Engineer** |
+| `soc_analyst`| `soc123` | Karan Mehta (Senior Cyber Threat Responder) | **SOC Analyst** |
+| `auditor` | `audit123` | Sarah Jenkins (ISO/IEC Lead External Auditor) | **External Auditor** |

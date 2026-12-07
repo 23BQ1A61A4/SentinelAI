@@ -18,19 +18,44 @@
 
 ---
 
-### 📚 Official Project Documentation Suite (12 Modules)
-1. **[Master Gap Analysis](PROJECT_GAP_ANALYSIS.md)**: Feature breakdown, verified capabilities, resolved bugs, and completion matrix.
-2. **[System Architecture](docs/PROJECT_ARCHITECTURE.md)**: 5-tier topology, multi-agent sequence diagrams, and dual-runtime design.
-3. **[10-Module Implementation](docs/MODULE_DOCUMENTATION.md)**: Detailed breakdown of Modules M1 to M10.
-4. **[12 Multi-Agent Specifications](docs/AGENT_DOCUMENTATION.md)**: Agent contracts, data contracts, and execution logic.
-5. **[REST API Documentation](docs/API_DOCUMENTATION.md)**: Complete FastAPI endpoints specification and request/response payloads.
-6. **[Database Architecture](docs/DATABASE_DOCUMENTATION.md)**: SQLite 7-table schema, ER diagram, and security logs.
-7. **[Automated Testing Report](docs/TESTING_REPORT.md)**: 42/42 passing Pytest tests, code coverage, and verification.
-8. **[Research & Innovations](docs/RESEARCH_AND_INNOVATION.md)**: Evidence chain formulas, judge reliability benchmarks, and SPEP cost matrix.
-9. **[Installation & Setup](docs/INSTALLATION_AND_SETUP.md)**: Prerequisites, 1-click launchers, and troubleshooting.
-10. **[User & Command Center Guide](docs/USER_GUIDE.md)**: Persona selection, attack simulation, and report generation.
-11. **[Known Limitations](docs/KNOWN_LIMITATIONS.md)**: Academic disclaimers, probabilistic LLM caveats, and future scope.
-12. **[Master Viva Blueprint](PROJECT_MASTER_BLUEPRINT.md)**: Complete quick cheatsheet for faculty review and viva defense.
+### 📚 Official Project Documentation Suite
+1. **[System Features & Architecture Documentation](docs/MODULE_DOCUMENTATION.md)**: Detailed technical breakdown of SentinelAI subsystems, agents, and formulas.
+2. **[Standalone RAG Utility Guide](modules/rag_system/README.md)**: CLI and Python retrieval usage built on SentinelAI's knowledge base and TF-IDF engine.
+3. **[Compliance Policy Corpus Data Card](modules/compliance_policy_management/DATA_CARD.md)**: Policy provenance policy, `[SYNTHETIC]` boundaries, and dual-annotator schema.
+4. **[Master Gap Analysis](PROJECT_GAP_ANALYSIS.md)**: Feature breakdown, verified capabilities, resolved fixes, and completion matrix.
+5. **[System Architecture](docs/PROJECT_ARCHITECTURE.md)**: 5-tier topology, multi-agent sequence diagrams, and dual-runtime design.
+6. **[12 Multi-Agent Specifications](docs/AGENT_DOCUMENTATION.md)**: Agent contracts, data contracts, and execution logic.
+7. **[REST API Documentation](docs/API_DOCUMENTATION.md)**: Complete FastAPI endpoints specification and request/response payloads.
+8. **[Database Architecture](docs/DATABASE_DOCUMENTATION.md)**: SQLite relational schema, policy corpus tables, and security logs.
+9. **[Automated Testing Report](docs/TESTING_REPORT.md)**: Pytest suites, execution guide, and test inventory.
+10. **[Research & Innovations](docs/RESEARCH_AND_INNOVATION.md)**: Evidence chain formulas, judge reliability benchmarks, and SPEP cost matrix.
+11. **[Installation & Setup](docs/INSTALLATION_AND_SETUP.md)**: Prerequisites, launchers, and environment setup.
+12. **[User & Command Center Guide](docs/USER_GUIDE.md)**: Persona selection, attack simulation, and report generation.
+13. **[Known Limitations](docs/KNOWN_LIMITATIONS.md)**: Academic disclaimers, probabilistic LLM caveats, and future scope.
+14. **[Master Viva Blueprint](PROJECT_MASTER_BLUEPRINT.md)**: Quick reference for project review and evaluation.
+
+---
+
+## 🎯 Project Overview & Objectives
+
+### Project Overview
+**SentinelAI** is an integrated **Agentic AI-Based Smart Compliance Auditor & AI Security Validation Platform** designed to evaluate enterprise LLM applications against **ISO/IEC 27001:2022**, **NIST CSF 2.0**, **NIST SP 800-53 Rev. 5**, and the **OWASP Top 10 for LLM Applications (2025/2026)** within one unified platform.
+
+### Objectives
+1. **Unify Regulatory Compliance & AI Red-Teaming**: Connect automated standards gap assessment (`ISO/IEC 27001`, `NIST CSF 2.0`, `NIST SP 800-53`) directly to empirical OWASP LLM threat validation through a quantitative Unified Evidence Chain.
+2. **Eliminate Single-Model Audit Bias**: Employ an adversarial multi-turn **AI Debate Engine** (`Red Team Skeptic` vs. `Blue Team Advocate` moderated by an impartial `Judge Agent`) before rendering risk verdicts.
+3. **Establish Verifiable Policy Evidence Workflows**: Provide policy corpus management supporting `[SYNTHETIC]` planted-gap evaluation, real organizational policy ingestion, exact document `evidence_span` verification, independent two-annotator labeling, 3×3 multi-class Cohen's Kappa agreement, and disagreement adjudication.
+4. **Deliver Executive & Technical Actionability**: Translate technical telemetry into plain-English executive summaries (`CEO Mode`), revenue-scaled illustrative financial exposure, 30/60/90-day remediation roadmaps, and tamper-evident SHA-256 PDF/Excel/JSON/Markdown reports.
+5. **Operate Deterministically Offline or with Google Gemini**: Ensure reproducible offline execution across air-gapped environments with seamless Gemini API enhancement when credentials are configured.
+
+### Major Integrated Capabilities
+
+| Subsystem | Location | Core Capabilities |
+| :--- | :--- | :--- |
+| **Retrieval-Augmented Generation (RAG) System** | `modules/rag_system/`, `backend/app/rag/`, `backend/app/services/rag_service.py` | Standalone TF-IDF retrieval CLI/API (`MiniRAGApp`) with optional Gemini synthesis + 8-step audit-grounded **AI Security Copilot**. |
+| **Security Control Catalogue & Threat Mapping** | `modules/security_control_catalogue/` | 14 NIST SP 800-53 controls mapped to NIST CSF 2.0 subcategories, ISO/IEC 27001 OLIR crosswalk, 10 OWASP LLM 2025 / MITRE ATLAS threats, 32-edge normalized M:N CSV crosswalk, 14/14 questionnaire, and programmatic integrity validator. |
+| **Compliance Policy Management & Evidence Annotation** | `modules/compliance_policy_management/`, `backend/app/database.py`, `backend/app/main.py` | External public policy source registry, `[SYNTHETIC]` planted-gap corpus, real policy upload/ingestion, dual independent annotators (`FULLY COVERED` / `PARTIALLY COVERED` / `NOT COVERED`), 3×3 Cohen's Kappa, disagreement adjudication, and CSV/JSON exports. |
+| **12-Agent Compliance, Red-Team & Debate Suite** | `backend/app/agents/`, `backend/app/services/`, `frontend/app.py` | Multi-agent governance auditing, Adaptive Red-Team Engine, Judge Reliability Research Lab (32 cases), RBAC across 6 roles, and multi-format reporting. |
 
 ---
 
@@ -403,10 +428,10 @@ SentinelAI provides a fully documented FastAPI OpenAPI interface accessible at `
 ### 2. Clone and Install Dependencies
 ```bash
 git clone <repository-url>
-cd smart-code-inspection-platform-group2
+cd sentinelaiMajorProject
 
 # Install required packages
-py -m pip install -r requirements.txt
+py -m pip install -r backend/requirements.txt
 ```
 
 ### 3. Environment Configuration (Optional)
@@ -416,7 +441,12 @@ cp .env.example .env
 ```
 *(Optional: Add `GEMINI_API_KEY=your_key_here` to enable Google Gemini reasoning. If omitted, SentinelAI operates deterministically offline).*
 
-### 4. Launching Backend & Dashboard
+### 4. Application Workflow & Launching Services
+
+1. **Authenticate & Select Role**: Sign in via the Streamlit Command Center (`Super Admin`, `CISO`, `Compliance Officer`, `AI Engineer`, `SOC Analyst`, or read-only `External Auditor`).
+2. **Onboard Organization & Run Multi-Agent Audit**: Select a preset enterprise profile or onboard a custom LLM system (`POST /audit/{id}` / `POST /audit/custom`) to run compliance scoring, Red vs. Blue adversarial debate, risk quantification, and 30/60/90-day forecasting.
+3. **Inspect Compliance Policy Corpus & Annotate Evidence**: Review `[SYNTHETIC]` planted-gap policies or ingest organizational policy text, collect independent two-annotator coverage labels (`FULLY COVERED`, `PARTIALLY COVERED`, `NOT COVERED`), compute live 3×3 Cohen's Kappa, adjudicate disagreements, and export annotated gold-label datasets.
+4. **Validate AI Security & Export Reports**: Probe OWASP LLM defenses in the AI Security Lab, inspect the Unified Evidence Chain, Judge Reliability Lab, and Adaptive Red-Team Lab, and download SHA-256 verified PDF, Excel (`.xlsx`), JSON, or Markdown reports.
 
 **Option A: Start FastAPI Backend (Port 8000)**
 ```bash
@@ -424,16 +454,35 @@ py -m uvicorn backend.app.main:app --reload --port 8000
 ```
 *Access interactive Swagger documentation at `http://localhost:8000/docs`.*
 
-**Option B: Start Streamlit SaaS Dashboard**
+**Option B: Start Streamlit Command Center (Port 8501)**
 ```bash
 py -m streamlit run frontend/app.py
 ```
 *Opens interactive cybersecurity dashboard at `http://localhost:8501`.*
 
-### 5. Running Automated Pytest Suite
+**Option C: Run Standalone RAG CLI**
 ```bash
+py modules/rag_system/mini_rag.py --stats
+py modules/rag_system/mini_rag.py --query "What are prompt injection mitigation controls?" --top-k 3
+```
+
+### 5. Testing Instructions
+```bash
+# Validate Control Catalogue & Threat Mapping integrity (14/14 controls, CSF 2.0, M:N CSV)
+py modules/security_control_catalogue/validator.py
+
+# Run backend automated test suite
 py -m pytest backend/tests -v
 ```
+
+---
+
+## 🎓 Expected Outcomes
+
+- **Unified Governance & Threat Visibility**: Correlated mapping across ISO/IEC 27001:2022, NIST CSF 2.0, NIST SP 800-53 Rev. 5, OWASP Top 10 for LLMs, and MITRE ATLAS.
+- **Bias-Mitigated Adversarial Risk Verdicts**: Multi-turn Skeptic vs. Advocate AI debate verdicts backed by quantitative evidence chains.
+- **Auditable Evidence Annotation Pipeline**: Reproducible dual-annotator policy coverage dataset generation with exact substring provenance and 3×3 Cohen's Kappa inter-rater reliability tracking.
+- **Executive-Ready Assurance Artifacts**: Tamper-evident SHA-256 PDF, Excel, JSON, and Markdown deliverables suitable for technical teams, governance officers, and executive leadership.
 
 ---
 

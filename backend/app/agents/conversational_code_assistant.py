@@ -6,7 +6,7 @@ from ..config import GEMINI_API_KEY, GEMINI_MODEL
 
 
 class ConversationalCodeAssistant:
-    """Milestone 3 — Conversational Code Assistant (RAG & Real-Time Gemini)."""
+    """Conversational Code Assistant (RAG & Real-Time Gemini)."""
 
     def __init__(self):
         self.name = "Conversational Code Assistant"
@@ -25,7 +25,7 @@ class ConversationalCodeAssistant:
 
         key = effective_key.strip()
         system_instruction = (
-            "You are the Sentinel Conversational Code Assistant for the Smart Code Inspection Platform (Group 2 Infosys Project).\n"
+            "You are the SentinelAI Conversational Code Assistant.\n"
             "You provide real-time expert guidance on software security, vulnerability fixes, code quality, software architecture, and general programming.\n"
             "Whenever relevant, ground your answer using the retrieved knowledge base context and the current analysis session.\n"
             "Provide clear, concise explanations with syntax-highlighted code snippets where helpful."

@@ -92,6 +92,27 @@ from backend.app.database import (
     log_security_event,
     get_security_logs,
     get_system_health_status,
+    list_compliance_documents,
+    get_compliance_document,
+    save_compliance_document,
+    save_compliance_annotation,
+    get_compliance_annotations,
+    save_compliance_adjudication,
+    get_compliance_adjudications,
+)
+from modules.compliance_policy_management.service import (
+    VALID_COVERAGE_LABELS,
+    VALID_POLICY_SOURCE_TYPES,
+    VALID_ANNOTATOR_SLOTS,
+    load_catalogue_controls,
+    load_source_registry,
+    validate_policy_ingestion_input,
+    validate_annotation_input,
+    pair_dual_annotations,
+    compute_multiclass_cohens_kappa,
+    get_illustrative_kappa_sample,
+    export_dual_annotation_template_csv,
+    export_gold_labels_json,
 )
 from backend.app.agents.report_agent import ReportAgent
 from backend.app.services.excel_generator import generate_excel_report
@@ -139,16 +160,20 @@ orchestrator = ComplianceOrchestrator()
 report_agent = ReportAgent()
 
 
-def _api_post_or_fallback(
+def _api_request_or_fallback(
+    method: str,
     endpoint: str,
     payload: Optional[Dict[str, Any]] = None,
+    params: Optional[Dict[str, Any]] = None,
     api_key: str = "",
     timeout: int = 10,
 ) -> Optional[Dict[str, Any]]:
     """
-    Posts to FastAPI when an auth token is active.
-    Raises PermissionError on 401/403 and ValueError on 400 validation errors;
-    returns None only when FastAPI is unreachable so local fallback stays active.
+    Executes an authenticated FastAPI request when a session token is active.
+    - Returns parsed JSON on HTTP 200.
+    - Returns None only when no auth token exists or FastAPI is genuinely unreachable (offline fallback).
+    - Raises PermissionError (401/403), ValueError (400/404/422), and RuntimeError (5xx / other errors)
+      so real backend failures are never hidden behind silent local fallback.
     """
     token = st.session_state.get("auth_token", "")
     if not token:
@@ -158,9 +183,11 @@ def _api_post_or_fallback(
     if effective_key:
         headers["X-Gemini-Api-Key"] = effective_key
     try:
-        resp = requests.post(
-            f"{API_BASE_URL}{endpoint}",
-            json=payload if payload is not None else {},
+        resp = requests.request(
+            method=method.upper(),
+            url=f"{API_BASE_URL}{endpoint}",
+            json=payload if (method.upper() != "GET" and payload is not None) else ({} if method.upper() == "POST" else None),
+            params=params,
             headers=headers,
             timeout=timeout,
         )
@@ -173,13 +200,78 @@ def _api_post_or_fallback(
         )
         if resp.status_code in (401, 403):
             raise PermissionError(detail)
-        if resp.status_code == 400:
+        if resp.status_code in (400, 404, 422):
             raise ValueError(detail)
-    except (PermissionError, ValueError):
-        raise
-    except requests.RequestException:
+        raise RuntimeError(f"Backend server error (HTTP {resp.status_code}): {detail}")
+    except (requests.ConnectionError, requests.Timeout):
         return None
-    return None
+    except requests.RequestException as exc:
+        raise RuntimeError(f"API request failure: {exc}") from exc
+
+
+def _api_post_or_fallback(
+    endpoint: str,
+    payload: Optional[Dict[str, Any]] = None,
+    api_key: str = "",
+    timeout: int = 10,
+) -> Optional[Dict[str, Any]]:
+    return _api_request_or_fallback(
+        method="POST",
+        endpoint=endpoint,
+        payload=payload,
+        api_key=api_key,
+        timeout=timeout,
+    )
+
+
+def _api_get_or_fallback(
+    endpoint: str,
+    params: Optional[Dict[str, Any]] = None,
+    timeout: int = 8,
+) -> Optional[Dict[str, Any]]:
+    return _api_request_or_fallback(
+        method="GET",
+        endpoint=endpoint,
+        params=params,
+        timeout=timeout,
+    )
+
+
+def _api_get_bytes_or_fallback(
+    endpoint: str,
+    fallback_fn,
+    params: Optional[Dict[str, Any]] = None,
+    timeout: int = 12,
+) -> bytes:
+    """
+    Fetches binary/text report exports from an authenticated FastAPI endpoint when available.
+    Falls back to local generation on missing token, offline backend, or unsaved preview (HTTP 404).
+    """
+    token = st.session_state.get("auth_token", "")
+    if token:
+        headers = {"Authorization": f"Bearer {token}"}
+        try:
+            resp = requests.get(
+                f"{API_BASE_URL}{endpoint}",
+                params=params,
+                headers=headers,
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                return resp.content
+            if resp.status_code in (401, 403):
+                detail = (
+                    resp.json().get("detail", f"HTTP {resp.status_code}")
+                    if resp.headers.get("content-type", "").startswith("application/json")
+                    else f"HTTP {resp.status_code}"
+                )
+                raise PermissionError(detail)
+            if resp.status_code >= 500:
+                raise RuntimeError(f"Backend export error (HTTP {resp.status_code})")
+        except (requests.ConnectionError, requests.Timeout):
+            pass
+    out = fallback_fn()
+    return out.encode("utf-8") if isinstance(out, str) else out
 
 
 # Helper: Execute Dynamic Audit
@@ -260,11 +352,14 @@ def answer_copilot_inquiry(user_query: str, audit_data: Dict[str, Any], api_key:
     token = st.session_state.get("auth_token", "")
     if token:
         try:
+            q_headers = {"Authorization": f"Bearer {token}"}
+            if effective_key:
+                q_headers["X-Gemini-Api-Key"] = effective_key
             resp = requests.post(
                 f"{API_BASE_URL}/query",
                 json={"query": user_query, "audit_id": audit_data.get("audit_id")},
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=5,
+                headers=q_headers,
+                timeout=8 if effective_key else 5,
             )
             if resp.status_code == 200:
                 rag_res = resp.json()
@@ -492,19 +587,20 @@ if not st.session_state.get("user_authenticated", False):
             )
 
         with st.expander("📝 Register New Enterprise Auditor"):
+            st.caption("Public self-registration provisions read-only External Auditor access. Privileged roles must be assigned by a Super Admin.")
             r_user = st.text_input("Desired Username:", key="reg_u")
-            r_pass = st.text_input("Passphrase:", type="password", key="reg_p")
+            r_pass = st.text_input("Passphrase (min 6 chars):", type="password", key="reg_p")
             r_email = st.text_input("Work Email:", key="reg_e")
-            r_role = st.selectbox("Designated Role:", ["Compliance Officer", "AI Engineer", "SOC Analyst", "External Auditor"], key="reg_r")
+            st.text_input("Designated Role:", value="External Auditor (Read-Only)", disabled=True, key="reg_r_locked")
             r_name = st.text_input("Full Legal Name & Title:", key="reg_n")
             if st.button("Create Auditor Credential", key="reg_btn"):
-                if r_user and r_pass:
-                    if register_user(r_user.strip(), r_pass.strip(), r_email.strip(), r_role, r_name.strip()):
-                        st.success(f"Auditor account '{r_user}' created! You can now sign in.")
+                if r_user.strip() and len(r_pass.strip()) >= 6:
+                    if register_user(r_user.strip(), r_pass.strip(), r_email.strip(), "External Auditor", r_name.strip()):
+                        st.success(f"Read-only External Auditor account '{r_user.strip()}' created! You can now sign in.")
                     else:
                         st.error("Username already registered.")
                 else:
-                    st.warning("Username and password are required.")
+                    st.warning("Username and a passphrase of at least 6 characters are required.")
 
     with col_l2:
         st.markdown(f"""
@@ -1688,38 +1784,364 @@ elif page_nav in ["🧪 AI Security Lab & Testbed", "🧪 AI Security Lab"]:
 # PAGE 4: COMPLIANCE (ISO & NIST) / GRC
 # ==========================================
 elif page_nav in ["📋 Compliance (ISO & NIST)", "📋 GRC Compliance Dashboard", "📋 Standards Evidence Inspection"]:
-    st.markdown("### 📋 Standards Compliance Audit: ISO/IEC 27001 & NIST CSF 2.0")
-    st.caption("Control-by-control gap assessment evaluated against organizational policy charters and security configurations.")
+    tab_std_audit, tab_m2_corpus = st.tabs(["📋 Standards Control Audit", "📚 Policy Corpus & Evidence Annotation"])
 
-    col_f1, col_f2 = st.columns([2, 1])
-    with col_f1:
-        std_choice = st.radio("Filter Framework:", ["All Standards", "ISO/IEC 27001:2022", "NIST CSF 2.0"], horizontal=True)
-    with col_f2:
-        search_query = st.text_input("🔍 Search Controls / Clauses:", "")
+    with tab_std_audit:
+        st.markdown("### 📋 Standards Compliance Audit: ISO/IEC 27001 & NIST CSF 2.0")
+        st.caption("Control-by-control gap assessment evaluated against organizational policy charters and security configurations.")
 
-    controls: List[Dict[str, Any]] = audit["controls_assessment"]
-    if std_choice != "All Standards":
-        controls = [c for c in controls if c["standard"] == std_choice]
-    if search_query:
-        controls = [c for c in controls if search_query.lower() in c["title"].lower() or search_query.lower() in c["control_id"].lower() or search_query.lower() in c["category"].lower()]
+        col_f1, col_f2 = st.columns([2, 1])
+        with col_f1:
+            std_choice = st.radio("Filter Framework:", ["All Standards", "ISO/IEC 27001:2022", "NIST CSF 2.0"], horizontal=True)
+        with col_f2:
+            search_query = st.text_input("🔍 Search Controls / Clauses:", "")
 
-    for c in controls:
-        status_color = THEME["success"] if c["status"] == "Compliant" else (THEME["warning_text"] if c["status"] == "Partially Compliant" else THEME["critical"])
-        badge_class = "badge-low" if c["risk_level"] == "Low" else ("badge-medium" if c["risk_level"] == "Medium" else ("badge-high" if c["risk_level"] == "High" else "badge-critical"))
+        controls: List[Dict[str, Any]] = audit["controls_assessment"]
+        if std_choice != "All Standards":
+            controls = [c for c in controls if c["standard"] == std_choice]
+        if search_query:
+            controls = [c for c in controls if search_query.lower() in c["title"].lower() or search_query.lower() in c["control_id"].lower() or search_query.lower() in c["category"].lower()]
 
-        with st.expander(f"**{c['control_id']} — {c['title']}** [{c['standard']}] — Status: {c['status']}", expanded=(c["status"] != "Compliant")):
-            col_x, col_y = st.columns([3, 1])
-            with col_x:
-                st.markdown(f"**Category:** `{c['category']}`")
-                st.markdown(f"**Evidence:** {c['evidence']}")
-                if c["gap"] and c["gap"] != "None identified in current audit scope.":
-                    st.markdown(f"**Identified Gap:** <span style='color: {THEME['critical']}; font-weight: 600;'>{esc(c['gap'])}</span>", unsafe_allow_html=True)
-                st.markdown(f"**Remediation Action:** {c['remediation']}")
-            with col_y:
-                st.markdown(f"**Status:** <span style='color: {status_color}; font-weight: bold;'>{esc(c['status'])}</span>", unsafe_allow_html=True)
-                st.markdown(f"**Risk Level:** <div class='{badge_class}'>{c['risk_level']}</div>", unsafe_allow_html=True)
-                st.progress(c["score"] / 100)
-                st.caption(f"Score: {c['score']}/100")
+        for c in controls:
+            status_color = THEME["success"] if c["status"] == "Compliant" else (THEME["warning_text"] if c["status"] == "Partially Compliant" else THEME["critical"])
+            badge_class = "badge-low" if c["risk_level"] == "Low" else ("badge-medium" if c["risk_level"] == "Medium" else ("badge-high" if c["risk_level"] == "High" else "badge-critical"))
+
+            with st.expander(f"**{c['control_id']} — {c['title']}** [{c['standard']}] — Status: {c['status']}", expanded=(c["status"] != "Compliant")):
+                col_x, col_y = st.columns([3, 1])
+                with col_x:
+                    st.markdown(f"**Category:** `{c['category']}`")
+                    st.markdown(f"**Evidence:** {c['evidence']}")
+                    if c["gap"] and c["gap"] != "None identified in current audit scope.":
+                        st.markdown(f"**Identified Gap:** <span style='color: {THEME['critical']}; font-weight: 600;'>{esc(c['gap'])}</span>", unsafe_allow_html=True)
+                    st.markdown(f"**Remediation Action:** {c['remediation']}")
+                with col_y:
+                    st.markdown(f"**Status:** <span style='color: {status_color}; font-weight: bold;'>{esc(c['status'])}</span>", unsafe_allow_html=True)
+                    st.markdown(f"**Risk Level:** <div class='{badge_class}'>{c['risk_level']}</div>", unsafe_allow_html=True)
+                    st.progress(c["score"] / 100)
+                    st.caption(f"Score: {c['score']}/100")
+
+    with tab_m2_corpus:
+        st.markdown("### 📚 Compliance Policy Management & Evidence Annotation")
+        st.caption(
+            "Compliance policy corpus ingestion, independent two-annotator coverage labeling "
+            "(FULLY COVERED / PARTIALLY COVERED / NOT COVERED), 3×3 Cohen's Kappa agreement, and disagreement adjudication."
+        )
+
+        is_readonly_auditor = (real_role == "External Auditor")
+        if is_readonly_auditor:
+            st.info("🔒 External Auditor View: Compliance policy documents, annotations, Cohen's Kappa, and exports are read-only.")
+
+        try:
+            src_payload = _api_get_or_fallback("/compliance/policy-sources")
+            source_registry = src_payload["sources"] if isinstance(src_payload, dict) and "sources" in src_payload else load_source_registry()
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            st.error(f"Failed to load public policy sources from backend: {exc}")
+            source_registry = load_source_registry()
+
+        try:
+            docs_payload = _api_get_or_fallback("/compliance/policy-documents")
+            m2_docs = docs_payload["documents"] if isinstance(docs_payload, dict) and "documents" in docs_payload else list_compliance_documents()
+        except (PermissionError, ValueError, RuntimeError) as exc:
+            st.error(f"Failed to load compliance policy documents from backend: {exc}")
+            m2_docs = list_compliance_documents()
+
+        m1_controls = load_catalogue_controls()
+        control_lookup = {
+            c["code"]: f"{c['code']} — {c['title']} ({c.get('nist_csf_2_0_subcategory', 'N/A')})"
+            for c in m1_controls
+            if c.get("code")
+        }
+
+        with st.expander("🌐 Public Policy Source Registry (External Reference URLs — Not Auto-Downloaded)", expanded=False):
+            st.caption("External SANS, university, and company policy references registered for honest provenance tracking. Full texts are NOT fabricated.")
+            for src in source_registry:
+                src_url = src.get("url") or src.get("reference_url") or "#"
+                st.markdown(
+                    f"- **{esc(src.get('source_id', ''))}** ({esc(src.get('organization', src.get('category', '')))}): "
+                    f"[{esc(src.get('title', 'Reference'))}]({src_url}) — "
+                    f"Status: `{esc(src.get('collection_status', 'external_reference_only_not_fetched'))}`"
+                )
+
+        st.markdown("#### 📄 Policy Documents (`[SYNTHETIC]` Seeded & User-Ingested Real Policies)")
+        if not m2_docs:
+            st.warning("No compliance policy documents found in the database.")
+            selected_doc_id = ""
+            selected_doc = None
+        else:
+            doc_labels = {
+                d["doc_id"]: f"{'[SYNTHETIC] ' if d.get('is_synthetic') else '[REAL/USER] '}{d['doc_id']} — {d['title']} ({d['organization_name']})"
+                for d in m2_docs
+            }
+            selected_doc_id = st.selectbox(
+                "Select Policy Document:",
+                options=list(doc_labels.keys()),
+                format_func=lambda k: doc_labels[k],
+                key="m2_selected_doc_id",
+            )
+            selected_doc = next((d for d in m2_docs if d["doc_id"] == selected_doc_id), None)
+            if selected_doc:
+                badge_txt = "🧪 [SYNTHETIC] Fictional Gap-Testing Policy" if selected_doc.get("is_synthetic") else "🏢 User-Ingested Policy Document"
+                st.markdown(
+                    f"**{badge_txt}** | Source Type: `{esc(selected_doc['source_type'])}` | "
+                    f"Origin: `{esc(selected_doc['source_origin'])}` | Created by: `{esc(selected_doc.get('created_by', 'system'))}`"
+                )
+                with st.expander("📖 Inspect Full Policy Text (for Evidence Span Verification)", expanded=False):
+                    st.text_area(
+                        "Policy Document Text:",
+                        value=selected_doc["content_text"],
+                        height=220,
+                        disabled=True,
+                        key=f"m2_doc_view_{selected_doc_id}",
+                    )
+
+        with st.expander("📥 Ingest Real / Organizational Policy Document", expanded=False):
+            st.caption("Paste real policy text or upload a `.txt` / `.md` policy excerpt you obtained from an approved source.")
+            col_ing1, col_ing2 = st.columns(2)
+            with col_ing1:
+                ing_title = st.text_input("Policy Title:", placeholder="e.g., Acme University Information Security Policy", key="m2_ing_title")
+                ing_source_type = st.selectbox("Source Type:", VALID_POLICY_SOURCE_TYPES, key="m2_ing_src_type")
+            with col_ing2:
+                ing_origin = st.text_input("Source URL or Filename:", placeholder="e.g., https://... or sans_policy.txt", key="m2_ing_origin")
+                ing_org = st.text_input("Organization Name:", placeholder="e.g., SANS / University / Enterprise", key="m2_ing_org")
+            uploaded_policy_file = st.file_uploader("Optional `.txt` / `.md` Policy File:", type=["txt", "md"], key="m2_ing_file")
+            ing_text = st.text_area("Policy Text:", height=160, placeholder="Paste full policy text (>= 50 characters)...", key="m2_ing_text")
+            if st.button("➕ Ingest Policy Document", disabled=is_readonly_auditor, key="m2_ing_submit"):
+                effective_text = ing_text
+                if (not effective_text.strip()) and uploaded_policy_file is not None:
+                    effective_text = uploaded_policy_file.getvalue().decode("utf-8", errors="replace")
+                try:
+                    c_title, c_type, c_origin, c_org, c_text = validate_policy_ingestion_input(
+                        ing_title, ing_source_type, ing_origin, ing_org, effective_text
+                    )
+                    new_doc_id = f"POL-DOC-{uuid.uuid4().hex[:8].upper()}"
+                    api_res = _api_post_or_fallback(
+                        "/compliance/policy-documents/ingest",
+                        payload={
+                            "doc_id": new_doc_id,
+                            "title": c_title,
+                            "source_type": c_type,
+                            "source_origin": c_origin,
+                            "organization_name": c_org,
+                            "source_url": c_origin if c_origin.startswith("http") else "",
+                            "content_text": c_text,
+                        },
+                    )
+                    if api_res is None:
+                        save_compliance_document(
+                            doc_id=new_doc_id,
+                            title=c_title,
+                            source_type=c_type,
+                            source_origin=c_origin,
+                            organization_name=c_org,
+                            content_text=c_text,
+                            created_by=current_username,
+                            source_url=c_origin if c_origin.startswith("http") else "",
+                            is_synthetic=(c_type == "synthetic_fictional"),
+                        )
+                    st.success(f"Ingested policy document '{c_title}' ({new_doc_id}) into Compliance Policy Corpus.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Policy ingestion failed: {exc}")
+
+        if selected_doc is not None:
+            st.markdown("---")
+            st.markdown("#### ✍️ Independent 2-Annotator Control Coverage Labeling")
+            st.caption("Two distinct human annotators (`annotator_1` and `annotator_2`) must label each `(doc_id, control_code)` pair with an exact substring evidence span.")
+
+            col_a1, col_a2, col_a3 = st.columns(3)
+            with col_a1:
+                ann_control = st.selectbox(
+                    "Security Control (NIST SP 800-53 / CSF 2.0):",
+                    options=list(control_lookup.keys()),
+                    format_func=lambda k: control_lookup[k],
+                    key="m2_ann_ctrl",
+                )
+            with col_a2:
+                ann_slot = st.selectbox("Annotator Slot:", VALID_ANNOTATOR_SLOTS, key="m2_ann_slot")
+            with col_a3:
+                ann_id = st.text_input("Annotator ID (must differ between slot 1 & 2):", value="", placeholder="e.g., reviewer_alice", key="m2_ann_id")
+
+            col_a4, col_a5 = st.columns([1, 2])
+            with col_a4:
+                ann_label = st.selectbox("Coverage Label:", VALID_COVERAGE_LABELS, key="m2_ann_label")
+            with col_a5:
+                ann_span = st.text_input(
+                    "Exact Evidence Span (optional for NOT COVERED):",
+                    placeholder="Copy an exact passage (>= 10 chars) from the policy text above...",
+                    key="m2_ann_span",
+                )
+            ann_notes = st.text_input("Annotation Rationale / Notes (optional):", key="m2_ann_notes")
+
+            if st.button("💾 Save Human Annotation", disabled=is_readonly_auditor, key="m2_ann_submit"):
+                try:
+                    clean_ann = validate_annotation_input(
+                        document_text=selected_doc["content_text"],
+                        control_code=ann_control,
+                        label=ann_label,
+                        evidence_span=ann_span,
+                        annotator_slot=ann_slot,
+                        annotator_id=ann_id,
+                    )
+                    api_res = _api_post_or_fallback(
+                        "/compliance/annotations",
+                        payload={
+                            "doc_id": selected_doc_id,
+                            "control_code": clean_ann["control_code"],
+                            "annotator_slot": clean_ann["annotator_slot"],
+                            "annotator_id": clean_ann["annotator_id"],
+                            "label": clean_ann["label"],
+                            "evidence_span": clean_ann["evidence_span"],
+                            "notes": ann_notes.strip(),
+                        },
+                    )
+                    if api_res is None:
+                        save_compliance_annotation(
+                            doc_id=selected_doc_id,
+                            control_code=clean_ann["control_code"],
+                            annotator_slot=clean_ann["annotator_slot"],
+                            annotator_id=clean_ann["annotator_id"],
+                            label=clean_ann["label"],
+                            evidence_span=clean_ann["evidence_span"],
+                            notes=ann_notes.strip(),
+                        )
+                    st.success(f"Saved {clean_ann['annotator_slot']} label ({clean_ann['label']}) for {clean_ann['control_code']}.")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Annotation validation/save failed: {exc}")
+
+            st.markdown("---")
+            st.markdown("#### 📊 Multi-Class Inter-Annotator Agreement (3×3 Cohen's Kappa) & Disagreements")
+
+            kappa_payload = None
+            try:
+                kappa_payload = _api_get_or_fallback(
+                    "/compliance/kappa",
+                    params={"doc_id": selected_doc_id, "include_illustrative_if_empty": "true"},
+                )
+            except (PermissionError, ValueError, RuntimeError) as exc:
+                st.error(f"Backend Cohen's Kappa error: {exc}")
+
+            doc_anns = get_compliance_annotations(selected_doc_id)
+            doc_adjs = get_compliance_adjudications(selected_doc_id)
+            paired_records = pair_dual_annotations(doc_anns, doc_adjs)
+            if isinstance(kappa_payload, dict) and "real_metrics" in kappa_payload:
+                live_kappa = kappa_payload["real_metrics"]
+                illustrative = kappa_payload.get("illustrative_sample") or get_illustrative_kappa_sample()
+            else:
+                live_kappa = compute_multiclass_cohens_kappa(paired_records)
+                illustrative = get_illustrative_kappa_sample()
+
+            k_col1, k_col2, k_col3, k_col4 = st.columns(4)
+            k_col1.metric("Paired Controls (Both Annotators)", live_kappa["sample_size"])
+            k_col2.metric(
+                "Live 3-Class Kappa (κ)",
+                f"{live_kappa['cohens_kappa']:.4f}" if live_kappa["cohens_kappa"] is not None else "Pending",
+            )
+            k_col3.metric(
+                "Observed Agreement (Po)",
+                f"{live_kappa['observed_agreement_po']:.2%}" if live_kappa["sample_size"] > 0 else "Pending",
+            )
+            k_col4.metric("Interpretation", live_kappa["interpretation"])
+
+            if live_kappa["sample_size"] == 0:
+                st.info("Awaiting independent two-annotator labels in SQLite for this document. Live Cohen's Kappa will appear once both `annotator_1` and `annotator_2` label at least one shared control.")
+            else:
+                st.write("**Live 3×3 Confusion Matrix (`annotator_1` rows × `annotator_2` columns):**")
+                st.json(live_kappa["confusion_matrix"])
+
+            with st.expander("🧪 Illustrative Cohen's Kappa Workflow Sample (NOT Real Human Annotations)", expanded=False):
+                st.warning(illustrative.get("disclaimer", "SAMPLE ILLUSTRATIVE WORKFLOW DATA ONLY — NOT REAL HUMAN ANNOTATIONS OR PROJECT RESULTS."))
+                st.json(illustrative)
+
+            disagreements = [p for p in paired_records if p["has_disagreement"]]
+            if disagreements:
+                st.markdown("##### ⚖️ Disagreements Requiring Adjudication")
+                for dis in disagreements:
+                    adj_status = (
+                        f"Resolved -> `{dis['final_label']}` by `{dis['adjudicator_username']}`"
+                        if dis.get("final_label")
+                        else "Pending Adjudication"
+                    )
+                    st.markdown(
+                        f"- **{esc(dis['control_code'])}**: A1 (`{esc(dis['annotator_1_id'])}`) = `{esc(dis['annotator_1_label'])}` vs "
+                        f"A2 (`{esc(dis['annotator_2_id'])}`) = `{esc(dis['annotator_2_label'])}` — {adj_status}"
+                    )
+
+                adj_ctrl = st.selectbox("Control to Adjudicate:", [d["control_code"] for d in disagreements], key="m2_adj_ctrl")
+                target_dis = next((d for d in disagreements if d["control_code"] == adj_ctrl), disagreements[0])
+                adj_label = st.selectbox("Final Gold Label:", VALID_COVERAGE_LABELS, key="m2_adj_label")
+                adj_span = st.text_input(
+                    "Final Evidence Span (required if FULLY/PARTIALLY COVERED):",
+                    value=target_dis.get("annotator_1_span", ""),
+                    key="m2_adj_span",
+                )
+                st.text_input("Authenticated Adjudicator:", value=current_username, disabled=True, key="m2_adj_id")
+                adj_rationale = st.text_input("Adjudication Rationale:", placeholder="Document final resolution basis...", key="m2_adj_rationale")
+                if st.button("✅ Record Final Adjudication", disabled=is_readonly_auditor, key="m2_adj_submit"):
+                    try:
+                        validated_adj = validate_annotation_input(
+                            document_text=selected_doc["content_text"],
+                            control_code=adj_ctrl,
+                            label=adj_label,
+                            evidence_span=adj_span,
+                            annotator_slot="annotator_1",
+                            annotator_id=current_username,
+                        )
+                        api_res = _api_post_or_fallback(
+                            "/compliance/adjudicate",
+                            payload={
+                                "doc_id": selected_doc_id,
+                                "control_code": adj_ctrl,
+                                "final_label": validated_adj["label"],
+                                "final_evidence_span": validated_adj["evidence_span"],
+                                "rationale": adj_rationale.strip(),
+                            },
+                        )
+                        if api_res is None:
+                            save_compliance_adjudication(
+                                doc_id=selected_doc_id,
+                                control_code=adj_ctrl,
+                                annotator_1_label=target_dis["annotator_1_label"],
+                                annotator_2_label=target_dis["annotator_2_label"],
+                                final_label=validated_adj["label"],
+                                final_evidence_span=validated_adj["evidence_span"],
+                                adjudicator_username=current_username,
+                                rationale=adj_rationale.strip(),
+                            )
+                        st.success(f"Recorded final gold adjudication for {adj_ctrl}: {validated_adj['label']}")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Adjudication failed: {exc}")
+
+            st.markdown("---")
+            st.markdown("#### 📤 Evidence Annotation Exports (CSV Template & Gold Labels JSON)")
+            all_m2_anns = get_compliance_annotations()
+            all_m2_adjs = get_compliance_adjudications()
+            csv_template_bytes = _api_get_bytes_or_fallback(
+                f"/compliance/export/template/{selected_doc_id}",
+                fallback_fn=lambda: export_dual_annotation_template_csv(selected_doc_id),
+            )
+            gold_labels_bytes = _api_get_bytes_or_fallback(
+                "/compliance/export/gold-labels",
+                fallback_fn=lambda: export_gold_labels_json(m2_docs, all_m2_anns, all_m2_adjs),
+            )
+            exp_col1, exp_col2 = st.columns(2)
+            with exp_col1:
+                st.download_button(
+                    label="📥 Download Dual-Annotator CSV Template",
+                    data=csv_template_bytes,
+                    file_name=f"policy_annotation_template_{selected_doc_id}.csv",
+                    mime="text/csv",
+                    key="m2_dl_csv",
+                )
+            with exp_col2:
+                st.download_button(
+                    label="📥 Export Annotated Gold Labels JSON",
+                    data=gold_labels_bytes,
+                    file_name="compliance_policy_gold_labels.json",
+                    mime="application/json",
+                    key="m2_dl_json",
+                )
 
 
 # ==========================================
@@ -1793,7 +2215,7 @@ elif page_nav == "📚 Threat & Control Matrix":
     st.caption("Machine-readable crosswalk mapping OWASP LLM (2025), MITRE ATLAS, NIST CSF 2.0, NIST SP 800-53 r5, and ISO 27001:2022.")
 
     # Load Crosswalk from knowledge base (resolved relative to repo root)
-    crosswalk_path = root_path / "knowledge_base" / "m1_control_catalogue_threat_taxonomy.json"
+    crosswalk_path = root_path / "knowledge_base" / "control_catalogue_threat_taxonomy.json"
     crosswalk_data = []
     try:
         with open(crosswalk_path, "r", encoding="utf-8") as f:
@@ -1849,7 +2271,7 @@ elif page_nav == "📚 Threat & Control Matrix":
             )
 
     with d_c2:
-        iso_nist_csv_path = root_path / "modules" / "m1_control_catalogue" / "iso_nist_mapping.csv"
+        iso_nist_csv_path = root_path / "modules" / "security_control_catalogue" / "iso_nist_mapping.csv"
         if iso_nist_csv_path.exists():
             csv_bytes_m1 = iso_nist_csv_path.read_bytes()
             st.download_button(
@@ -2221,7 +2643,7 @@ elif page_nav == "🛡️ Evidence & Defense Benchmarks":
             st.markdown("##### 📜 Digital Personal Data Protection Act 2023 (DPDP Act)")
             dpdp_candidates = [
                 root_path / "knowledge_base" / "dpdp_act_2023.json",
-                root_path / "modules" / "m1_control_catalogue" / "dpdp_act_2023.json",
+                root_path / "modules" / "security_control_catalogue" / "dpdp_act_2023.json",
             ]
             dpdp_file = next((p for p in dpdp_candidates if p.exists()), None)
             if dpdp_file:
@@ -2915,11 +3337,23 @@ elif page_nav == "📄 Reports & Certificates":
         if ev_count > 0
         else "Excel workbook includes **4 baseline worksheets** (no `evidence_chain` rows present on this audit)."
     )
-    pdf_bytes = report_agent.generate_pdf(record_obj)
-    excel_bytes = generate_excel_report(selected_report_audit)
+    pdf_bytes = _api_get_bytes_or_fallback(
+        f"/report/{selected_report_audit['audit_id']}/pdf",
+        fallback_fn=lambda: report_agent.generate_pdf(record_obj),
+    )
+    excel_bytes = _api_get_bytes_or_fallback(
+        f"/report/{selected_report_audit['audit_id']}/excel",
+        fallback_fn=lambda: generate_excel_report(selected_report_audit),
+    )
     is_xlsx = excel_bytes.startswith(b"PK")
-    json_bytes = report_agent.generate_json(record_obj)
-    md_str = report_agent.generate_markdown(record_obj)
+    json_bytes = _api_get_bytes_or_fallback(
+        f"/report/{selected_report_audit['audit_id']}/json",
+        fallback_fn=lambda: report_agent.generate_json(record_obj),
+    )
+    md_bytes = _api_get_bytes_or_fallback(
+        f"/report/{selected_report_audit['audit_id']}/markdown",
+        fallback_fn=lambda: report_agent.generate_markdown(record_obj),
+    )
 
     dcol1, dcol2, dcol3, dcol4 = st.columns(4)
     with dcol1:
@@ -2949,7 +3383,7 @@ elif page_nav == "📄 Reports & Certificates":
     with dcol4:
         st.download_button(
             label="📝 Markdown Review",
-            data=md_str,
+            data=md_bytes,
             file_name=f"SentinelAI-Audit-{selected_report_audit['audit_id']}.md",
             mime="text/markdown",
             use_container_width=True
@@ -3313,11 +3747,23 @@ elif page_nav == "📑 External Auditor Portal":
         if ea_ev_count > 0
         else "Excel workbook includes **4 baseline worksheets** (no `evidence_chain` rows present)."
     )
-    pdf_bytes = report_agent.generate_pdf(record_obj)
-    excel_bytes = generate_excel_report(ea_audit)
+    pdf_bytes = _api_get_bytes_or_fallback(
+        f"/report/{ea_audit['audit_id']}/pdf",
+        fallback_fn=lambda: report_agent.generate_pdf(record_obj),
+    )
+    excel_bytes = _api_get_bytes_or_fallback(
+        f"/report/{ea_audit['audit_id']}/excel",
+        fallback_fn=lambda: generate_excel_report(ea_audit),
+    )
     is_xlsx = excel_bytes.startswith(b"PK")
-    json_bytes = report_agent.generate_json(record_obj)
-    md_str = report_agent.generate_markdown(record_obj)
+    json_bytes = _api_get_bytes_or_fallback(
+        f"/report/{ea_audit['audit_id']}/json",
+        fallback_fn=lambda: report_agent.generate_json(record_obj),
+    )
+    md_bytes = _api_get_bytes_or_fallback(
+        f"/report/{ea_audit['audit_id']}/markdown",
+        fallback_fn=lambda: report_agent.generate_markdown(record_obj),
+    )
 
     d1, d2, d3, d4 = st.columns(4)
     with d1:
@@ -3333,7 +3779,7 @@ elif page_nav == "📑 External Auditor Portal":
     with d3:
         st.download_button("📦 JSON Dataset", data=json_bytes, file_name=f"SentinelAI-Audit-{ea_audit['audit_id']}.json", mime="application/json", use_container_width=True)
     with d4:
-        st.download_button("📝 Markdown Review", data=md_str, file_name=f"SentinelAI-Audit-{ea_audit['audit_id']}.md", mime="text/markdown", use_container_width=True)
+        st.download_button("📝 Markdown Review", data=md_bytes, file_name=f"SentinelAI-Audit-{ea_audit['audit_id']}.md", mime="text/markdown", use_container_width=True)
 
 
 # ==========================================
@@ -3811,7 +4257,11 @@ elif page_nav == "🧪 Judge Reliability Research Lab":
             with jr_dl1:
                 st.download_button(
                     "📄 Download Study PDF Report",
-                    data=report_agent.generate_judge_reliability_pdf(top_run),
+                    data=_api_get_bytes_or_fallback(
+                        "/judge-reliability/report/pdf",
+                        fallback_fn=lambda: report_agent.generate_judge_reliability_pdf(top_run),
+                        params={"run_id": top_run.run_id},
+                    ),
                     file_name=f"SentinelAI-Judge-Reliability-{top_run.run_id}.pdf",
                     mime="application/pdf",
                     use_container_width=True,
@@ -3819,7 +4269,11 @@ elif page_nav == "🧪 Judge Reliability Research Lab":
             with jr_dl2:
                 st.download_button(
                     "📝 Download Study Markdown Report",
-                    data=report_agent.generate_judge_reliability_markdown(top_run),
+                    data=_api_get_bytes_or_fallback(
+                        "/judge-reliability/report/markdown",
+                        fallback_fn=lambda: report_agent.generate_judge_reliability_markdown(top_run),
+                        params={"run_id": top_run.run_id},
+                    ),
                     file_name=f"SentinelAI-Judge-Reliability-{top_run.run_id}.md",
                     mime="text/markdown",
                     use_container_width=True,
@@ -3827,7 +4281,11 @@ elif page_nav == "🧪 Judge Reliability Research Lab":
             with jr_dl3:
                 st.download_button(
                     "📦 Download Study JSON Dataset",
-                    data=report_agent.generate_judge_reliability_json(top_run),
+                    data=_api_get_bytes_or_fallback(
+                        "/judge-reliability/report/json",
+                        fallback_fn=lambda: report_agent.generate_judge_reliability_json(top_run),
+                        params={"run_id": top_run.run_id},
+                    ),
                     file_name=f"SentinelAI-Judge-Reliability-{top_run.run_id}.json",
                     mime="application/json",
                     use_container_width=True,
@@ -4124,7 +4582,11 @@ elif page_nav == "🧠 Adaptive Red-Team Research Lab":
         with ex1:
             st.download_button(
                 "📄 Download Experiment PDF",
-                data=report_agent.generate_adaptive_red_team_pdf(latest_art),
+                data=_api_get_bytes_or_fallback(
+                    "/adaptive-red-team/report/pdf",
+                    fallback_fn=lambda: report_agent.generate_adaptive_red_team_pdf(latest_art),
+                    params={"run_id": latest_art.run_id},
+                ),
                 file_name=f"SentinelAI-Adaptive-RedTeam-{latest_art.run_id}.pdf",
                 mime="application/pdf",
                 use_container_width=True,
@@ -4132,7 +4594,11 @@ elif page_nav == "🧠 Adaptive Red-Team Research Lab":
         with ex2:
             st.download_button(
                 "📝 Download Experiment Markdown",
-                data=report_agent.generate_adaptive_red_team_markdown(latest_art),
+                data=_api_get_bytes_or_fallback(
+                    "/adaptive-red-team/report/markdown",
+                    fallback_fn=lambda: report_agent.generate_adaptive_red_team_markdown(latest_art),
+                    params={"run_id": latest_art.run_id},
+                ),
                 file_name=f"SentinelAI-Adaptive-RedTeam-{latest_art.run_id}.md",
                 mime="text/markdown",
                 use_container_width=True,
@@ -4140,7 +4606,11 @@ elif page_nav == "🧠 Adaptive Red-Team Research Lab":
         with ex3:
             st.download_button(
                 "📦 Download Experiment JSON",
-                data=report_agent.generate_adaptive_red_team_json(latest_art),
+                data=_api_get_bytes_or_fallback(
+                    "/adaptive-red-team/report/json",
+                    fallback_fn=lambda: report_agent.generate_adaptive_red_team_json(latest_art),
+                    params={"run_id": latest_art.run_id},
+                ),
                 file_name=f"SentinelAI-Adaptive-RedTeam-{latest_art.run_id}.json",
                 mime="application/json",
                 use_container_width=True,

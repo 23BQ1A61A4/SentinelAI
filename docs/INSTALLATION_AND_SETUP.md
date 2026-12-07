@@ -25,7 +25,7 @@ In Windows File Explorer, open:
    - Starts Streamlit on `http://localhost:8501`.
    - Automatically opens your default browser to `http://localhost:8501`.
 2. **Run Tests**: Double-click **`run_tests.bat`**.
-3. **Verify Module 1**: In `modules/m1_control_catalogue/`, double-click **`run_validator.bat`**.
+3. **Validate Control Catalogue**: In `modules/security_control_catalogue/`, double-click **`run_validator.bat`**.
 
 ---
 

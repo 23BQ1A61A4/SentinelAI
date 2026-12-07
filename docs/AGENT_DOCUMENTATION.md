@@ -1,4 +1,4 @@
-# SentinelAI — 12 Multi-Agent Architecture Specifications & Data Contracts
+# SentinelAI — Multi-Agent Architecture Specifications & Data Contracts
 
 **Project**: *SentinelAI — Agentic AI-Based Smart Compliance Auditor & AI Security Validation Platform for Enterprise LLM Systems*  
 **Batch**: `AIML-B05` · Major Project · 2026–2027  
@@ -8,7 +8,7 @@
 
 ## 1. Multi-Agent Overview
 
-SentinelAI deploys 12 autonomous, specialized agents coordinated sequentially and deliberatively by the `ComplianceOrchestrator`. Every agent operates under a strict data contract defined using Pydantic models.
+SentinelAI deploys 13 specialized agent subsystems (covering the 12 core governance/audit stages plus publication report generation) coordinated by `ComplianceOrchestrator`. Every agent operates under strict Pydantic schemas.
 
 ```mermaid
 flowchart TD

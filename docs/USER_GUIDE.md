@@ -13,14 +13,16 @@ Upon opening `http://localhost:8501`, SentinelAI enforces an **Enterprise Authen
 ### 1-Click Quick Demo Login Cards:
 For frictionless faculty review and viva demonstrations, 6 pre-configured persona cards are provided directly on the login screen. Click any card to auto-fill credentials:
 
-| Persona Role | User Account | Password | Hardware MFA TOTP | Authorized Capabilities |
+| Persona Role | User Account | Password | Authentication Mode | Authorized Capabilities |
 | :--- | :--- | :--- | :--- | :--- |
-| **Super Admin** | `admin` | `admin` | `749201` | Full administrative control, user role management, system diagnostics. |
-| **CISO Executive** | `ciso` | `ciso` | `749201` | Financial liability models ($5M–$12M), downtime risk, board PDF reports. |
-| **Compliance Officer**| `compliance`| `compliance` | `749201` | ISO 27001 Annex A, NIST CSF 2.0 controls, gap analysis. |
-| **AI Security Engineer**| `ai_engineer`| `engineer` | `749201` | 14 Defense toggles, Prompt Injection testbed, cloud API allowlists. |
-| **SOC Analyst** | `soc_analyst`| `analyst` | `749201` | Real-time threat feed, Red vs Blue Arena, Judge rulings. |
-| **External Auditor** | `auditor` | `auditor` | `749201` | Read-only evidence trail, SHA-256 certificate validation. |
+| **Super Admin** | `admin` | `admin123` | Salted PBKDF2 + JWT | Full administrative control, user role management, system diagnostics. |
+| **CISO Executive** | `ciso` | `ciso123` | Salted PBKDF2 + JWT | Illustrative financial liability models, downtime risk, board PDF reports. |
+| **Compliance Officer**| `compliance`| `comp123` | Salted PBKDF2 + JWT | ISO 27001 Annex A, NIST CSF 2.0 controls, policy corpus & adjudication. |
+| **AI Security Engineer**| `ai_engineer`| `dev123` | Salted PBKDF2 + JWT | 14 Defense toggles, Prompt Injection testbed, cloud API allowlists. |
+| **SOC Analyst** | `soc_analyst`| `soc123` | Salted PBKDF2 + JWT | Real-time threat feed, Red vs Blue Arena, Judge rulings. |
+| **External Auditor** | `auditor` | `audit123` | Salted PBKDF2 + JWT | Read-only evidence trail, SHA-256 certificate validation. |
+
+> *Note: Hardware TOTP MFA is not enabled in local mode; authentication uses salted PBKDF2 password hashes and signed expiring HS256 JWT tokens.*
 
 ---
 

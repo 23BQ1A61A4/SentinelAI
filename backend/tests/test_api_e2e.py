@@ -165,6 +165,32 @@ def test_api_endpoints_reject_api_key_in_query_or_body(auth_headers):
     assert hdr_chat.status_code == 200
     assert secret_val not in hdr_chat.text
 
+    # /query must match /api/analyze and /api/chat API key rejection rules
+    q_rag = client.post(
+        f"/query?api_key={secret_val}",
+        json={"query": "ISO 27001 controls"},
+        headers=auth_headers,
+    )
+    assert q_rag.status_code == 400
+    assert secret_val not in q_rag.text
+
+    for body_field in ("apiKey", "api_key", "gemini_api_key"):
+        b_rag = client.post(
+            "/query",
+            json={"query": "ISO 27001 controls", body_field: secret_val},
+            headers=auth_headers,
+        )
+        assert b_rag.status_code == 400
+        assert secret_val not in b_rag.text
+
+    hdr_rag = client.post(
+        "/query",
+        json={"query": "ISO 27001 controls"},
+        headers={**auth_headers, "X-Gemini-Api-Key": secret_val},
+    )
+    assert hdr_rag.status_code == 200
+    assert secret_val not in hdr_rag.text
+
 
 def test_html_routes_and_jwt_frontend_scripts_serving():
     routes = [

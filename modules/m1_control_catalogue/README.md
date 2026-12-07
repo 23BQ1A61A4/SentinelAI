@@ -1,4 +1,4 @@
-# Module 1 (M1): Control Catalogue & AI Threat Taxonomy
+# Security Control Catalogue & AI Threat Taxonomy
 
 **Project**: *SentinelAI — Agentic AI-Based Smart Compliance Auditor & AI Security Validation Platform for Enterprise LLM Systems*  
 **Batch**: `AIML-B05` · Major Project · 2026–2027  
@@ -7,33 +7,34 @@
 
 ---
 
-## 🎯 Executive Overview
+## 🎯 Overview
 
-Module 1 (M1) establishes the foundational cyber-governance and AI threat ontology for the entire SentinelAI platform. Before autonomous AI agents can audit code or simulate adversarial red-teaming attacks, the platform requires an authoritative, machine-readable repository of international security controls, vulnerability taxonomies, and crosswalk relationships.
+The **Security Control Catalogue & AI Threat Taxonomy** establishes the cyber-governance and AI threat ontology for the SentinelAI platform. Before autonomous agents audit organizational policies or simulate adversarial attacks, the platform queries this machine-readable repository of international security controls, vulnerability taxonomies, and crosswalk relationships.
 
-This module delivers:
+Key deliverables:
 1. **Machine-Readable Control Catalogue** (`controls.json`, `controls.csv`): Grounded in **NIST SP 800-53 Rev. 5** and **NIST Cybersecurity Framework (CSF) 2.0** across key control families (`AC`, `IA`, `SI`, `SC`, `AU`, `IR`) tailored explicitly for Generative AI/LLM workloads.
-2. **Official NIST OLIR Crosswalk** (`iso_nist_mapping.csv`): Strict cross-referencing between NIST controls and **ISO/IEC 27001:2022 Annex A** controls without fictitious clauses.
-3. **AI Threat Taxonomy** (`threats.json`): Comprehensive classification synthesizing **OWASP Top 10 for LLM Applications (2025)**, **MITRE ATLAS (Adversarial Threat Landscape for AI Systems)**, and **NIST AI 600-1**.
-4. **Unified Compliance & Security Evidence Chain** (`threat_control_mapping.json`): Groundbreaking many-to-many bidirectional mapping demonstrating how an AI security exploit cascades directly into regulatory non-compliance.
-5. **Self-Assessment Questionnaire** (`questionnaire.json`): Weighted enterprise audit questionnaire with required evidentiary artifacts.
-6. **Automated Crosswalk Validator** (`validator.py`, `run_validator.bat`): Referential integrity engine that verifies zero dangling references and calculates catalogue coverage metrics.
+2. **Official NIST OLIR Crosswalk** (`iso_nist_mapping.csv`): Cross-referencing between NIST controls and **ISO/IEC 27001:2022 Annex A** controls without fictitious clauses.
+3. **AI Threat Taxonomy** (`threats.json`): Classification synthesizing **OWASP Top 10 for LLM Applications (2025)**, **MITRE ATLAS**, and **NIST AI 600-1**.
+4. **Unified Threat-to-Control Evidence Chain** (`threat_control_mapping.json`, `threat_control_many_to_many.csv`): Many-to-many bidirectional mapping demonstrating how an AI security exploit cascades into regulatory non-compliance across 32 relational edges.
+5. **Self-Assessment Questionnaire** (`questionnaire.json`): 14-question weighted enterprise audit questionnaire covering 100% of catalogued controls (`14/14`).
+6. **Automated Crosswalk Validator** (`validator.py`, `run_validator.bat`): Referential integrity engine verifying zero dangling references and computing catalogue coverage metrics.
 
 ---
 
-## 📁 Module 1 File Structure
+## 📁 Catalogue File Structure
 
 ```text
 modules/m1_control_catalogue/
-├── controls.json               # 14 Detailed NIST SP 800-53 Rev. 5 controls with LLM guidance
-├── controls.csv                # Tabular spreadsheet version of NIST controls
-├── iso_nist_mapping.csv        # Official NIST OLIR crosswalk to ISO/IEC 27001:2022 Annex A
-├── threats.json                # Complete OWASP LLM 2025 + MITRE ATLAS threat taxonomy
-├── threat_control_mapping.json # Innovation 1: Unified Evidence Chain connecting threats to controls
-├── questionnaire.json          # Machine-scorable enterprise self-assessment questionnaire
-├── validator.py                # Python schema integrity and referential cross-checker
-├── run_validator.bat           # 1-Click double-clickable Windows validation batch script
-└── README.md                   # This comprehensive module documentation
+├── controls.json                     # 14 NIST SP 800-53 Rev. 5 controls with CSF 2.0 & LLM guidance
+├── controls.csv                      # Tabular spreadsheet version of NIST controls
+├── iso_nist_mapping.csv              # Official NIST OLIR crosswalk to ISO/IEC 27001:2022 Annex A
+├── threats.json                      # OWASP LLM 2025 + MITRE ATLAS threat taxonomy
+├── threat_control_mapping.json       # Unified Evidence Chain connecting threats to controls
+├── threat_control_many_to_many.csv   # Normalized 32-edge many-to-many threat-to-control CSV
+├── questionnaire.json                # 14-question enterprise self-assessment questionnaire
+├── validator.py                      # Python schema integrity and referential cross-checker
+├── run_validator.bat                 # 1-Click double-clickable Windows validation batch script
+└── README.md                         # Feature documentation
 ```
 
 ---
@@ -71,51 +72,46 @@ When Red Team agents simulate a prompt injection exploit, the platform automatic
 
 ---
 
-## ⚡ How to Run and Verify M1
+## ⚡ Validation & Verification
 
 ### Option 1: 1-Click Double Click
-In Windows File Explorer, simply double-click:
+In Windows File Explorer, run:
 `run_validator.bat`
 
 ### Option 2: Terminal Execution
 ```bash
-cd modules/m1_control_catalogue
-python validator.py
+py modules/m1_control_catalogue/validator.py
 ```
 
 ### Expected Output:
 ```text
 ===========================================================================
-       SENTINELAI: MODULE 1 (M1) INTEGRITY & CROSSWALK VALIDATOR
+   SENTINELAI: CONTROL CATALOGUE & THREAT MAPPING INTEGRITY VALIDATOR
 ===========================================================================
-✔ [Controls JSON] Loaded 14 controls across 5 families.
-✔ [Controls CSV] Exact row count parity confirmed (14 rows).
-✔ [Threats JSON] Loaded 10 AI Threats (OWASP LLM Top 10 2025 / MITRE ATLAS).
-✔ [Evidence Chain Mapping] 10/10 threats mapped to primary controls.
-✔ [NIST OLIR Crosswalk] Loaded 24 ISO/IEC 27001:2022 crosswalk relationships.
-✔ [Self-Assessment Questionnaire] 13 audit questions (Max Score: 135).
-✔ [Catalogue Coverage] 100.0% of catalogued control families covered in questionnaire.
+[Controls] 14 controls (14 with NIST CSF 2.0 subcategories)
+[Threats] 10 OWASP LLM 2025 threats (10 mapped)
+[ISO OLIR Crosswalk] 24 ISO/IEC 27001:2022 crosswalk relationships
+[Many-to-Many CSV] 32 normalized threat-to-control edges
+[Questionnaire] 14 questions | Coverage: 100.0% | Max Score: 145
 
 ===========================================================================
                            VALIDATION SUMMARY
 ===========================================================================
-🏆 100% VALIDATION PASSED! Zero errors and zero warnings found.
-   Module 1 (M1) is verified, consistent, and ready for viva demonstration.
-===========================================================================
+VALIDATION PASSED: 0 errors, 0 warnings, 100.0% control questionnaire coverage.
 ```
 
 ---
 
-## 🎓 Viva Questions & Model Answers for Module 1
+## 🎓 Technical Design Rationale & Viva Notes
 
-**Q1: Why did you start with Module 1 instead of jumping straight into AI agent coding?**  
-*Model Answer*: "In academic software engineering and enterprise cybersecurity, building autonomous AI agents without a structured ontology leads to hallucinations and non-standardized audit results. Module 1 establishes the deterministic ground-truth catalogue: official NIST SP 800-53 Rev. 5 controls, NIST OLIR ISO 27001 mappings, and OWASP LLM 2025 threat vectors. Our agents (Policy Agent, Compliance Agent, Red/Blue Team) query this exact catalogue during audit deliberation."
+**Q1: Why ground the platform in a formal Control Catalogue & Threat Taxonomy?**  
+*Model Answer*: "Building autonomous AI agents without a structured ontology leads to hallucinations and inconsistent audit results. The Control Catalogue establishes deterministic ground truth: official NIST SP 800-53 Rev. 5 controls with NIST CSF 2.0 subcategories, NIST OLIR ISO 27001 mappings, and OWASP LLM 2025 threat vectors queried by SentinelAI agents during deliberation."
 
-**Q2: What is the NIST OLIR crosswalk and why is it important in your project?**  
-*Model Answer*: "NIST OLIR stands for Online Informative References. Rather than subjectively inventing arbitrary relationships between NIST and ISO 27001, OLIR provides officially validated, peer-reviewed crosswalk mappings with clear mathematical relationships (Equivalent, Subset-of, Intersects). This ensures that our compliance scoring is academically defensible and enterprise-grade."
+**Q2: What is the NIST OLIR crosswalk and why is it important?**  
+*Model Answer*: "NIST OLIR stands for Online Informative References. Rather than inventing arbitrary relationships between NIST and ISO 27001, OLIR provides formally documented crosswalk relationships (`Equivalent`, `Subset-of`, `Intersects`), ensuring compliance scoring remains traceable."
 
-**Q3: How does your Threat Taxonomy bridge classic cybersecurity with Generative AI?**  
-*Model Answer*: "Classic standards like ISO 27001 and NIST SP 800-53 were written for traditional web apps and cloud systems. Generative AI introduces non-deterministic attack vectors such as Prompt Injection (OWASP LLM01) and System Prompt Leakage (OWASP LLM07). Module 1 creates an explicit bridge: we mapped each AI-specific threat directly to underlying fundamental controls like Input Validation (SI-10), Boundary Protection (SC-7), and Least Privilege (AC-6)."
+**Q3: How does the Threat Taxonomy bridge classic cybersecurity with Generative AI?**  
+*Model Answer*: "Classic standards like ISO 27001 and NIST SP 800-53 address conventional IT infrastructure. Generative AI introduces non-deterministic risks such as Prompt Injection (OWASP LLM01) and System Prompt Leakage (OWASP LLM07). Mapping each AI-specific threat directly to underlying controls like Input Validation (`SI-10`), Boundary Protection (`SC-7`), and Least Privilege (`AC-6`) bridges both domains cleanly."
 
 ---
 

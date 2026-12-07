@@ -5,7 +5,7 @@ Translates complex technical cybersecurity telemetry into:
 2. Business Impact Modeling: Estimated operational downtime, financial exposure ranges, and business unit risk.
 """
 
-from typing import List, Dict, Any, Tuple
+from typing import List, Dict, Any, Tuple, Optional
 from ..models.compliance_schemas import (
     CEOSummary,
     BusinessImpact,
@@ -28,7 +28,8 @@ class CEOAgent:
         ai_security_score: int,
         verdict: AuditVerdict,
         controls: List[ControlAssessment],
-        ai_findings: List[AISecurityFinding]
+        ai_findings: List[AISecurityFinding],
+        policy_analysis: Optional[Dict[str, Any]] = None,
     ) -> Tuple[CEOSummary, BusinessImpact]:
         """
         Generates simple English CEO summary and financial/downtime impact model.
@@ -63,6 +64,15 @@ class CEOAgent:
             risk_summary = (
                 "Your enterprise AI systems demonstrated robust defenses against all tested attack vectors. "
                 "Access controls, data filtering, and governance standards meet high industry benchmarks."
+            )
+
+        if policy_analysis:
+            doc_cnt = policy_analysis.get("document_count", 0)
+            maturity = policy_analysis.get("governance_maturity", "Unknown")
+            pol_gaps = policy_analysis.get("policy_gaps", [])
+            risk_summary = (
+                f"{risk_summary} Policy governance review inspected {doc_cnt} document(s) "
+                f"(maturity: {maturity}, {len(pol_gaps)} gap(s) flagged)."
             )
 
         # Top 3 Risks in simple English

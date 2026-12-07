@@ -77,6 +77,13 @@ from .database import (
     update_user_status,
     log_security_event,
     VALID_ENTERPRISE_ROLES,
+    list_compliance_documents,
+    get_compliance_document,
+    save_compliance_document,
+    save_compliance_annotation,
+    get_compliance_annotations,
+    save_compliance_adjudication,
+    get_compliance_adjudications,
 )
 
 # Initialize SQLite database schema
@@ -99,7 +106,7 @@ app.add_middleware(
 security_scheme = HTTPBearer(auto_error=False)
 WRITE_AUTHORIZED_ROLES = {"Super Admin", "CISO", "Compliance Officer", "AI Engineer", "SOC Analyst"}
 ADMIN_ROLES = {"Super Admin", "CISO"}
-SELF_REGISTER_ROLES = {"Compliance Officer", "AI Engineer", "SOC Analyst", "External Auditor"}
+SELF_REGISTER_ROLES = {"External Auditor"}
 
 
 def get_current_user(
@@ -161,7 +168,7 @@ def _safe_error_detail(prefix: str, exc: Exception, *secrets_to_mask: Optional[s
 def _reject_query_api_key(request: Request) -> None:
     """Rejects API keys passed via URL query parameters to prevent proxy/log exposure."""
     for param_name in request.query_params.keys():
-        if param_name.lower() in ("api_key", "apikey"):
+        if param_name.lower() in ("api_key", "apikey", "gemini_api_key", "gemini_key"):
             raise HTTPException(
                 status_code=400,
                 detail="API keys must not be passed in URL query parameters. Use X-Gemini-Api-Key header.",
@@ -749,6 +756,263 @@ def api_export_adaptive_red_team_report(
     raise HTTPException(status_code=400, detail="Format must be 'json', 'markdown', or 'pdf'.")
 
 
+# ---------------- Compliance Policy Management & Annotation API Routes ----------------
+
+@app.get("/compliance/policy-sources")
+@app.get("/m2/sources", include_in_schema=False)
+def api_compliance_policy_sources(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Returns registered external public policy sources (SANS/University/Company reference registry)."""
+    from modules.compliance_policy_management.service import load_source_registry
+    return {"sources": load_source_registry()}
+
+
+@app.get("/compliance/policy-documents")
+@app.get("/m2/documents", include_in_schema=False)
+def api_compliance_list_documents(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Lists all persisted compliance policy documents (synthetic labeled [SYNTHETIC] + user-ingested real policies)."""
+    docs = list_compliance_documents()
+    return {"count": len(docs), "documents": docs}
+
+
+@app.post("/compliance/policy-documents/ingest")
+@app.post("/m2/documents/ingest", include_in_schema=False)
+def api_compliance_ingest_document(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Validates and ingests a real or explicitly [SYNTHETIC]-tagged policy document into SQLite."""
+    import uuid
+    from modules.compliance_policy_management.service import validate_policy_ingestion_input
+
+    try:
+        clean_title, clean_type, clean_origin, clean_org, clean_text = validate_policy_ingestion_input(
+            title=str(payload.get("title", "")),
+            source_type=str(payload.get("source_type", "public_company_policy")),
+            source_origin=str(payload.get("source_origin", "")),
+            organization_name=str(payload.get("organization_name", "")),
+            raw_text=str(payload.get("content_text", "")),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    doc_id = str(payload.get("doc_id", "")).strip() or f"POL-DOC-{uuid.uuid4().hex[:8].upper()}"
+    saved = save_compliance_document(
+        doc_id=doc_id,
+        title=clean_title,
+        source_type=clean_type,
+        source_origin=clean_origin,
+        organization_name=clean_org,
+        content_text=clean_text,
+        created_by=current_user["username"],
+        source_url=str(payload.get("source_url", "")).strip(),
+        is_synthetic=(clean_type == "synthetic_fictional"),
+        planted_gaps=payload.get("planted_gaps") if isinstance(payload.get("planted_gaps"), dict) else {},
+    )
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Ingested Policy Document {doc_id} ({clean_type})",
+        "SUCCESS",
+    )
+    return {"status": "success", "document": saved}
+
+
+@app.get("/compliance/annotations")
+@app.get("/m2/annotations", include_in_schema=False)
+def api_compliance_list_annotations(
+    doc_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Lists dual-annotator submissions and paired comparison items."""
+    from modules.compliance_policy_management.service import pair_dual_annotations
+
+    raw_anns = get_compliance_annotations(doc_id=doc_id)
+    adjs = get_compliance_adjudications(doc_id=doc_id)
+    paired = pair_dual_annotations(raw_anns, adjs)
+    return {
+        "raw_count": len(raw_anns),
+        "paired_count": len(paired),
+        "annotations": raw_anns,
+        "paired": paired,
+    }
+
+
+@app.post("/compliance/annotations")
+@app.post("/m2/annotations", include_in_schema=False)
+def api_compliance_submit_annotation(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Validates security control code, 3-class label, exact document evidence span, and annotator independence."""
+    from modules.compliance_policy_management.service import validate_m2_annotation_input
+
+    doc_id = str(payload.get("doc_id", "")).strip()
+    doc = get_compliance_document(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"Policy Document '{doc_id}' not found.")
+
+    try:
+        validated = validate_m2_annotation_input(
+            document_text=doc["content_text"],
+            control_code=str(payload.get("control_code", "")),
+            label=str(payload.get("label", "")),
+            evidence_span=str(payload.get("evidence_span", "")),
+            annotator_slot=str(payload.get("annotator_slot", "")),
+            annotator_id=str(payload.get("annotator_id", current_user["username"])),
+        )
+        saved = save_compliance_annotation(
+            doc_id=doc_id,
+            control_code=validated["control_code"],
+            annotator_slot=validated["annotator_slot"],
+            annotator_id=validated["annotator_id"],
+            label=validated["label"],
+            evidence_span=validated["evidence_span"],
+            notes=str(payload.get("notes", "")).strip(),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Policy Annotation {doc_id}:{validated['control_code']} ({validated['annotator_slot']}={validated['label']})",
+        "SUCCESS",
+    )
+    return {"status": "success", "annotation": saved}
+
+
+@app.get("/compliance/kappa")
+@app.get("/m2/kappa", include_in_schema=False)
+def api_compliance_cohens_kappa(
+    doc_id: Optional[str] = Query(None),
+    include_illustrative_if_empty: bool = Query(False),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Computes exact 3-class multi-annotator Cohen's Kappa from persisted SQLite dual annotations."""
+    from modules.compliance_policy_management.service import (
+        compute_multiclass_cohens_kappa,
+        get_illustrative_kappa_sample,
+        pair_dual_annotations,
+    )
+
+    paired = pair_dual_annotations(get_compliance_annotations(doc_id=doc_id), get_compliance_adjudications(doc_id=doc_id))
+    real_stats = compute_multiclass_cohens_kappa(paired)
+    if real_stats["sample_size"] == 0 and include_illustrative_if_empty:
+        return {"real_metrics": real_stats, "illustrative_sample": get_illustrative_kappa_sample()}
+    return {"real_metrics": real_stats, "illustrative_sample": None}
+
+
+@app.get("/compliance/disagreements")
+@app.get("/m2/disagreements", include_in_schema=False)
+def api_compliance_disagreements(
+    doc_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Identifies Annotator 1 vs Annotator 2 label disagreements and returns adjudications."""
+    from modules.compliance_policy_management.service import pair_dual_annotations
+
+    adjs = get_compliance_adjudications(doc_id=doc_id)
+    paired = pair_dual_annotations(get_compliance_annotations(doc_id=doc_id), adjs)
+    disagreements = [p for p in paired if p["has_disagreement"]]
+    return {
+        "total_paired": len(paired),
+        "disagreements_count": len(disagreements),
+        "disagreements": disagreements,
+        "adjudications": adjs,
+    }
+
+
+@app.post("/compliance/adjudicate")
+@app.post("/m2/adjudicate", include_in_schema=False)
+def api_compliance_adjudicate(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Resolves a dual-annotator disagreement or confirms final annotated gold label with evidence span."""
+    from modules.compliance_policy_management.service import VALID_M2_LABELS, pair_dual_annotations, validate_m2_annotation_input
+
+    doc_id = str(payload.get("doc_id", "")).strip()
+    control_code = str(payload.get("control_code", "")).strip().upper()
+    final_label = str(payload.get("final_label", "")).strip().upper()
+    final_span = str(payload.get("final_evidence_span", "")).strip()
+    rationale = str(payload.get("rationale", "")).strip()
+
+    doc = get_compliance_document(doc_id)
+    if not doc:
+        raise HTTPException(status_code=404, detail=f"Policy Document '{doc_id}' not found.")
+    if final_label not in VALID_M2_LABELS:
+        raise HTTPException(status_code=400, detail=f"final_label must be one of {VALID_M2_LABELS}.")
+
+    paired = pair_dual_annotations(get_compliance_annotations(doc_id=doc_id), get_compliance_adjudications(doc_id=doc_id))
+    target_pair = next((p for p in paired if p["control_code"] == control_code), None)
+    if not target_pair:
+        raise HTTPException(status_code=404, detail=f"Paired dual annotations not found for ({doc_id}, {control_code}).")
+
+    try:
+        validated = validate_m2_annotation_input(
+            document_text=doc["content_text"],
+            control_code=control_code,
+            label=final_label,
+            evidence_span=final_span,
+            annotator_slot="annotator_1",
+            annotator_id=current_user["username"],
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    adj = save_compliance_adjudication(
+        doc_id=doc_id,
+        control_code=control_code,
+        annotator_1_label=target_pair["annotator_1_label"],
+        annotator_2_label=target_pair["annotator_2_label"],
+        final_label=validated["label"],
+        final_evidence_span=validated["evidence_span"],
+        adjudicator_username=current_user["username"],
+        rationale=rationale,
+    )
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Adjudicated Policy Label {doc_id}:{control_code} -> {validated['label']}",
+        "SUCCESS",
+    )
+    return {"status": "success", "adjudication": adj}
+
+
+@app.get("/compliance/export/template/{doc_id}")
+@app.get("/m2/export/template/{doc_id}", include_in_schema=False)
+def api_compliance_export_template(
+    doc_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    from modules.compliance_policy_management.service import export_dual_annotation_template_csv
+
+    if not get_compliance_document(doc_id):
+        raise HTTPException(status_code=404, detail=f"Policy Document '{doc_id}' not found.")
+    return Response(
+        content=export_dual_annotation_template_csv(doc_id),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="policy-annotation-template-{doc_id}.csv"'},
+    )
+
+
+@app.get("/compliance/export/gold-labels")
+@app.get("/m2/export/gold-labels", include_in_schema=False)
+def api_compliance_export_gold_labels(
+    doc_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    from modules.compliance_policy_management.service import export_gold_labels_json
+
+    docs = [get_compliance_document(doc_id)] if doc_id else list_compliance_documents()
+    docs = [d for d in docs if d]
+    return Response(
+        content=export_gold_labels_json(docs, get_compliance_annotations(doc_id=doc_id), get_compliance_adjudications(doc_id=doc_id)),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="compliance-policy-gold-labels.json"'},
+    )
+
+
 # ---------------- Additional Blueprint REST Routes ----------------
 
 @app.post("/auth/login")
@@ -787,18 +1051,21 @@ def api_auth_login(request: Request, payload: Dict[str, str] = Body(...)):
 
 @app.post("/auth/register")
 def api_auth_register(payload: Dict[str, str] = Body(...)):
-    """User registration endpoint restricted to non-privileged self-service roles."""
+    """Public self-registration endpoint restricted strictly to read-only External Auditor access."""
     from .database import register_user
     username = payload.get("username", "").strip()
     password = payload.get("password", "")
     email = payload.get("email", "").strip()
-    requested_role = payload.get("role", "Compliance Officer").strip()
+    requested_role = (payload.get("role") or "External Auditor").strip()
     full_name = payload.get("full_name", "").strip()
 
     if not username or len(password) < 6:
         raise HTTPException(status_code=400, detail="Username and password (min 6 chars) are required.")
     if requested_role not in SELF_REGISTER_ROLES:
-        raise HTTPException(status_code=403, detail="Cannot self-register with privileged role.")
+        raise HTTPException(
+            status_code=403,
+            detail="Public self-registration is restricted to the read-only External Auditor role. Contact a Super Admin for privileged role provisioning.",
+        )
 
     success = register_user(username, password, email, role=requested_role, full_name=full_name)
     if not success:
@@ -1008,11 +1275,20 @@ def api_history_audits(current_user: Dict[str, Any] = Depends(get_current_user))
 
 @app.post("/query")
 def api_rag_query(
+    request: Request,
     payload: Dict[str, Any] = Body(...),
+    x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
     current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """Executes the read-only 8-step RAG flow grounded in the active or requested audit record."""
     from .services.rag_service import rag_service
+    body_secret = (
+        payload.get("apiKey")
+        or payload.get("api_key")
+        or payload.get("gemini_api_key")
+        or payload.get("geminiKey")
+    )
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key, body_secret)
     q = str(payload.get("query", "") or "")
     if not q.strip():
         raise HTTPException(status_code=400, detail="Query cannot be empty.")
@@ -1026,7 +1302,7 @@ def api_rag_query(
         if audits:
             active_audit_dict = audits[0].model_dump()
 
-    result = rag_service.execute_8_step_rag(q, active_audit=active_audit_dict)
+    result = rag_service.execute_8_step_rag(q, active_audit=active_audit_dict, api_key=effective_key)
     return result
 
 
