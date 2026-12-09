@@ -448,17 +448,21 @@ cp .env.example .env
 3. **Inspect Compliance Policy Corpus & Annotate Evidence**: Review `[SYNTHETIC]` planted-gap policies or ingest organizational policy text, collect independent two-annotator coverage labels (`FULLY COVERED`, `PARTIALLY COVERED`, `NOT COVERED`), compute live 3×3 Cohen's Kappa, adjudicate disagreements, and export annotated gold-label datasets.
 4. **Validate AI Security & Export Reports**: Probe OWASP LLM defenses in the AI Security Lab, inspect the Unified Evidence Chain, Judge Reliability Lab, and Adaptive Red-Team Lab, and download SHA-256 verified PDF, Excel (`.xlsx`), JSON, or Markdown reports.
 
-**Option A: Start FastAPI Backend (Port 8000)**
+**Primary Option A: Unified Single-Server Website (Port 8000, Auto `.venv`)**
+Double-click `START_WEBSITE.bat` on Windows (automatically creates `.venv`, installs `requirements-web.txt`, launches FastAPI + custom HTML/CSS/JS SPA, and opens `http://127.0.0.1:8000` — Streamlit is not required), or run manually:
 ```bash
-py -m uvicorn backend.app.main:app --reload --port 8000
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements-web.txt
+.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 ```
-*Access interactive Swagger documentation at `http://localhost:8000/docs`.*
+*Access the primary SentinelAI website at `http://127.0.0.1:8000`, preserved legacy pages at `/legacy`, and OpenAPI Swagger documentation at `http://127.0.0.1:8000/docs`.*
 
-**Option B: Start Streamlit Command Center (Port 8501)**
+**Optional Option B: Legacy Multi-Page Streamlit Dashboard (Port 8501)**
+Double-click `start_app.bat` (starts FastAPI `:8000` + Streamlit `:8501`), or run:
 ```bash
 py -m streamlit run frontend/app.py
 ```
-*Opens interactive cybersecurity dashboard at `http://localhost:8501`.*
+*Opens the optional Streamlit dashboard at `http://localhost:8501`.*
 
 **Option C: Run Standalone RAG CLI**
 ```bash

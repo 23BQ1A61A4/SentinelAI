@@ -9,10 +9,14 @@ echo =====================================================================
 echo Current Directory: %CD%
 echo.
 
-set PYCMD=python
-where python >nul 2>&1
-if %errorlevel% neq 0 (
-    set PYCMD=py
+if exist ".venv\Scripts\python.exe" (
+    set "PYCMD=.venv\Scripts\python.exe"
+) else (
+    set "PYCMD=python"
+    where python >nul 2>&1
+    if errorlevel 1 (
+        set "PYCMD=py"
+    )
 )
 
 echo [1/3] Running Security Control Catalogue Integrity Validator...

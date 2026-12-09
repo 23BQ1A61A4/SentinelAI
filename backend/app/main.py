@@ -1,4 +1,6 @@
 import io
+import json
+import os
 import re
 from pathlib import Path
 from typing import Optional, List, Dict, Any
@@ -8,7 +10,16 @@ from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.staticfiles import StaticFiles
 
-from .config import PORT, HOST, GEMINI_API_KEY, ALLOWED_ORIGINS
+from .config import PORT, HOST, GEMINI_API_KEY, GEMINI_MODEL, ALLOWED_ORIGINS
+from .services.security_lab_service import (
+    DEMO_PERSONAS,
+    DEMO_PERSONA_MAP,
+    get_security_lab_config,
+    run_cloud_allowlist_lab,
+    run_dlp_sandbox,
+    run_prompt_injection_lab,
+    run_rate_limit_simulation,
+)
 from .services.security import (
     create_access_token,
     verify_access_token,
@@ -1079,6 +1090,87 @@ def api_auth_me(current_user: Dict[str, Any] = Depends(get_current_user)):
     return current_user
 
 
+def _is_demo_login_enabled(request: Request) -> bool:
+    """Restricts passwordless quick-demo switching strictly to localhost unless explicitly enabled."""
+    flag = os.getenv("SENTINEL_ENABLE_DEMO_LOGIN", "").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
+        return False
+    if flag in {"1", "true", "yes", "on"}:
+        return True
+    if os.getenv("SENTINEL_ENV", "").strip().lower() == "production":
+        return False
+    client_host = (request.client.host if request.client else "").strip().lower()
+    return client_host in {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+@app.get("/auth/demo-personas")
+def api_auth_demo_personas(request: Request):
+    """Lists safe enterprise quick-demo persona metadata without exposing credentials."""
+    enabled = _is_demo_login_enabled(request)
+    return {
+        "demo_enabled": enabled,
+        "personas": [
+            {
+                "persona": p["persona"],
+                "title": p["title"],
+                "role": p["role"],
+                "summary": p["summary"],
+                "landing_page": p["landing_page"],
+            }
+            for p in DEMO_PERSONAS
+        ],
+    }
+
+
+@app.post("/auth/demo-login")
+def api_auth_demo_login(request: Request, payload: Dict[str, str] = Body(...)):
+    """Issues an authenticated JWT for a selected localhost demo persona without embedding secrets in frontend JS."""
+    if not _is_demo_login_enabled(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Quick-demo persona login is disabled outside local development mode.",
+        )
+    persona_id = str(payload.get("persona", "") or "").strip().lower()
+    persona_info = DEMO_PERSONA_MAP.get(persona_id)
+    if not persona_info:
+        raise HTTPException(status_code=400, detail="Unsupported demo persona.")
+
+    client_host = request.client.host if request.client else "unknown"
+    rate_key = f"{client_host}:demo:{persona_id}"
+    allowed, retry_after = check_login_rate_limit(rate_key)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail=f"Too many demo login attempts. Retry in {retry_after} seconds.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    user = get_user_by_username(persona_info["username"])
+    if not user:
+        raise HTTPException(status_code=404, detail="Seeded persona account not found.")
+    if user.get("status") == "Deactivated":
+        raise HTTPException(status_code=403, detail="Account is deactivated.")
+    clear_login_failures(rate_key)
+    jwt_token = create_access_token(username=user["username"], role=user["role"], user_id=user["id"])
+    log_security_event(
+        user["username"],
+        user["role"],
+        f"Demo Persona Sign-In ({persona_info['title']})",
+        "SUCCESS",
+    )
+    return {
+        "status": "success",
+        "user": user,
+        "token": jwt_token,
+        "token_type": "bearer",
+        "persona": {
+            "persona": persona_info["persona"],
+            "title": persona_info["title"],
+            "landing_page": persona_info["landing_page"],
+        },
+    }
+
+
 @app.get("/admin/users")
 def api_admin_list_users(current_user: Dict[str, Any] = Depends(require_roles("Super Admin"))):
     """Lists all platform users (Super Admin only)."""
@@ -1195,39 +1287,104 @@ def api_dashboard_summary(current_user: Dict[str, Any] = Depends(get_current_use
 @app.post("/compliance/check")
 def api_compliance_check(
     profile: OrganizationProfile,
+    request: Request,
+    x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
     """Audits ISO 27001 & NIST CSF compliance for an organization without creating duplicate history rows."""
-    record = compliance_orchestrator.run_full_audit(profile, user_id=current_user["id"], persist=False)
-    return {
-        "iso_score": record.iso_compliance_score,
-        "nist_score": record.nist_compliance_score,
-        "overall_compliance": record.overall_compliance_score,
-        "controls": record.controls_assessment
-    }
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key)
+    try:
+        record = compliance_orchestrator.run_full_audit(
+            profile,
+            api_key=effective_key,
+            user_id=current_user["id"],
+            persist=False,
+        )
+        return {
+            "iso_score": record.iso_compliance_score,
+            "nist_score": record.nist_compliance_score,
+            "overall_compliance": record.overall_compliance_score,
+            "controls": record.controls_assessment,
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail("Compliance check error", e, effective_key),
+        )
 
 
 @app.post("/ai-security/test")
 def api_ai_security_test(
     profile: OrganizationProfile,
+    request: Request,
+    x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
     """Executes Red Team OWASP attack simulations and Blue Team validation."""
-    record = compliance_orchestrator.run_full_audit(profile, user_id=current_user["id"], persist=False)
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key)
+    try:
+        record = compliance_orchestrator.run_full_audit(
+            profile,
+            api_key=effective_key,
+            user_id=current_user["id"],
+            persist=False,
+        )
+        return {
+            "ai_security_score": record.ai_security_score,
+            "findings": record.ai_security_findings,
+        }
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail("AI security test error", e, effective_key),
+        )
+
+
+@app.get("/agents/status")
+def api_agents_status(
+    audit_id: Optional[str] = Query(None),
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """Returns initialization status and latest execution latency for all 13 SentinelAI agent subsystems."""
+    timings: Dict[str, float] = {}
+    if audit_id:
+        record = get_compliance_audit(audit_id)
+        if record:
+            timings = record.agent_execution_times
+    else:
+        audits = get_all_compliance_audits()
+        if audits:
+            timings = audits[0].agent_execution_times
+    snapshot = compliance_orchestrator.get_agent_health_snapshot(timings)
     return {
-        "ai_security_score": record.ai_security_score,
-        "findings": record.ai_security_findings
+        "total": len(snapshot),
+        "healthy": sum(1 for item in snapshot if item.get("healthy")),
+        "agents": snapshot,
     }
 
 
 @app.post("/agents/debate")
 def api_agents_debate(
     profile: OrganizationProfile,
+    request: Request,
+    x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
     current_user: Dict[str, Any] = Depends(require_write_access),
 ):
     """Runs the multi-turn AI debate engine (Red Skeptic vs Blue Advocate vs Judge)."""
-    record = compliance_orchestrator.run_full_audit(profile, user_id=current_user["id"], persist=False)
-    return record.debate_result
+    effective_key = _resolve_header_api_key(request, x_gemini_api_key)
+    try:
+        record = compliance_orchestrator.run_full_audit(
+            profile,
+            api_key=effective_key,
+            user_id=current_user["id"],
+            persist=False,
+        )
+        return record.debate_result
+    except Exception as e:
+        raise HTTPException(
+            status_code=500,
+            detail=_safe_error_detail("Agent debate error", e, effective_key),
+        )
 
 
 @app.get("/risk/analysis")
@@ -1549,6 +1706,197 @@ def api_report_pdf(
         raise HTTPException(status_code=500, detail=_safe_error_detail("PDF generation failed", e))
 
 
+# ---------------- Interactive AI Security Lab & Gemini Connectivity Routes ----------------
+
+MAX_SECURITY_LAB_INPUT_CHARS = 20000
+
+
+@app.get("/security-lab/config")
+def api_security_lab_config(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """Returns 14 security control metadata, attack presets, DLP sample, cloud allowlists, and SPEP patterns."""
+    return get_security_lab_config()
+
+
+@app.post("/security-lab/prompt-injection")
+def api_security_lab_prompt_injection(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Executes multi-layer SPEP prompt injection scan and dual-channel prompt sanitization."""
+    raw_prompt = str(payload.get("payload", "") or "")
+    if not raw_prompt.strip():
+        raise HTTPException(status_code=400, detail="Adversarial or test payload text is required.")
+    if len(raw_prompt) > MAX_SECURITY_LAB_INPUT_CHARS:
+        raise HTTPException(status_code=413, detail=f"Payload exceeds {MAX_SECURITY_LAB_INPUT_CHARS} character safety bound.")
+
+    threshold_raw = payload.get("threshold", 0.40)
+    try:
+        threshold = float(threshold_raw)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="threshold must be a numeric value between 0.05 and 0.95.")
+    if not (0.05 <= threshold <= 0.95):
+        raise HTTPException(status_code=400, detail="threshold must be between 0.05 and 0.95.")
+
+    firewall_enabled = bool(payload.get("firewall_enabled", True))
+    enabled_patterns = payload.get("enabled_patterns") if isinstance(payload.get("enabled_patterns"), dict) else None
+
+    result = run_prompt_injection_lab(
+        payload=raw_prompt,
+        threshold=threshold,
+        firewall_enabled=firewall_enabled,
+        enabled_patterns=enabled_patterns,
+    )
+    event_status = "ALERT" if (result["is_triggered"] and not firewall_enabled) else "SUCCESS"
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Security Lab Prompt Scan (cos={result['cosine_score']:.3f}, fw={firewall_enabled})",
+        event_status,
+    )
+    return result
+
+
+@app.post("/security-lab/dlp")
+def api_security_lab_dlp(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Executes Output Token DLP scanning including Verhoeff-validated Aadhaar masking."""
+    text = str(payload.get("text", "") or "")
+    if not text.strip():
+        raise HTTPException(status_code=400, detail="Text input for DLP inspection is required.")
+    if len(text) > MAX_SECURITY_LAB_INPUT_CHARS:
+        raise HTTPException(status_code=413, detail=f"DLP text exceeds {MAX_SECURITY_LAB_INPUT_CHARS} character safety bound.")
+
+    dlp_enabled = bool(payload.get("dlp_enabled", True))
+    result = run_dlp_sandbox(text=text, dlp_enabled=dlp_enabled)
+    event_status = "ALERT" if (not dlp_enabled and result["would_have_redacted"] > 0) else "SUCCESS"
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Security Lab DLP Scan (enabled={dlp_enabled}, redacted={result['redaction_count']}, aadhaar={result['aadhaar_verhoeff_hits']})",
+        event_status,
+    )
+    return result
+
+
+@app.post("/security-lab/cloud-allowlist")
+def api_security_lab_cloud_allowlist(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Validates egress AI URLs, cloud IAM/compute verbs (AWS/GCP/Azure), and SPEP-05 step-up confirmation."""
+    target_url = str(payload.get("target_url", "") or "").strip() or None
+    cloud_provider = str(payload.get("cloud_provider", "AWS") or "AWS").strip()
+    command = str(payload.get("command", "") or "").strip() or None
+    step_up_action = str(payload.get("step_up_action", "") or "").strip() or None
+    step_up_token = str(payload.get("step_up_token", "") or "")
+
+    if not any([target_url, command, step_up_action]):
+        raise HTTPException(status_code=400, detail="Provide at least one target_url, command, or step_up_action to validate.")
+
+    result = run_cloud_allowlist_lab(
+        target_url=target_url,
+        cloud_provider=cloud_provider,
+        command=command,
+        step_up_action=step_up_action,
+        step_up_token=step_up_token,
+    )
+    url_ok = result.get("url_check", {}).get("is_allowed", True)
+    cmd_ok = result.get("command_check", {}).get("is_allowed", True)
+    step_ok = result.get("step_up_check", {}).get("is_authorized", True)
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Security Lab Allowlist Gate ({cloud_provider} url_ok={url_ok}, cmd_ok={cmd_ok}, step_ok={step_ok})",
+        "SUCCESS" if (url_ok and cmd_ok and step_ok) else "ALERT",
+    )
+    return result
+
+
+@app.post("/security-lab/rate-limit")
+def api_security_lab_rate_limit(
+    payload: Dict[str, Any] = Body(...),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Runs deterministic OWASP LLM10 ingress traffic burst simulation."""
+    endpoint = str(payload.get("endpoint", "") or "")
+    try:
+        rpm = int(payload.get("rate_limit_rpm", 60))
+        burst = int(payload.get("burst_volume", 90))
+        tokens = int(payload.get("token_ceiling", 2048))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="rate_limit_rpm, burst_volume, and token_ceiling must be integers.")
+
+    result = run_rate_limit_simulation(
+        endpoint=endpoint,
+        rate_limit_rpm=rpm,
+        burst_volume=burst,
+        token_ceiling=tokens,
+    )
+    log_security_event(
+        current_user["username"],
+        current_user["role"],
+        f"Security Lab Rate-Limit Burst ({result['burst_volume']} reqs, {result['throttled_requests']} throttled)",
+        "SUCCESS",
+    )
+    return result
+
+
+@app.post("/gemini/test-connection")
+def api_gemini_test_connection(
+    request: Request,
+    payload: Optional[Dict[str, Any]] = Body(default=None),
+    x_gemini_api_key: Optional[str] = Header(None, alias="X-Gemini-Api-Key"),
+    current_user: Dict[str, Any] = Depends(require_write_access),
+):
+    """Tests optional Gemini connectivity using X-Gemini-Api-Key header or backend .env without persisting/exposing secrets."""
+    body_obj = payload if isinstance(payload, dict) else {}
+    body_secret = (
+        body_obj.get("apiKey")
+        or body_obj.get("api_key")
+        or body_obj.get("gemini_api_key")
+        or body_obj.get("geminiKey")
+    )
+    header_key = _resolve_header_api_key(request, x_gemini_api_key, body_secret)
+    active_key = (header_key or GEMINI_API_KEY or "").strip()
+    mode = "session_header" if header_key else ("server_env" if GEMINI_API_KEY else "offline_fallback")
+
+    if not active_key:
+        return {
+            "status": "offline_fallback",
+            "connected": False,
+            "mode": mode,
+            "model": GEMINI_MODEL,
+            "detail": "No Gemini API key configured in browser header or server .env; deterministic offline fallback is active.",
+        }
+
+    try:
+        from google import genai
+        client = genai.Client(api_key=active_key)
+        probe = client.models.generate_content(model=GEMINI_MODEL, contents="Reply with OK")
+        has_text = bool(getattr(probe, "text", None))
+        return {
+            "status": "connected" if has_text else "degraded",
+            "connected": has_text,
+            "mode": mode,
+            "model": GEMINI_MODEL,
+            "detail": (
+                f"Gemini connectivity verified ({GEMINI_MODEL}, source={mode})."
+                if has_text
+                else "Gemini API responded cleanly with empty text; deterministic fallback remains ready."
+            ),
+        }
+    except Exception as exc:
+        return {
+            "status": "error",
+            "connected": False,
+            "mode": mode,
+            "model": GEMINI_MODEL,
+            "detail": _safe_error_detail("Gemini connection check failed", exc, active_key),
+        }
+
+
 # ---------------- Frontend Static & Route Serving ----------------
 
 if frontend_dir.exists():
@@ -1566,6 +1914,23 @@ def serve_index():
     if index_file.exists():
         return FileResponse(str(index_file))
     return {"message": "SentinelAI Multi-Agent Compliance Auditor API is active."}
+
+
+@app.get("/catalogue")
+def api_catalogue(current_user: Dict[str, Any] = Depends(get_current_user)):
+    root = Path(__file__).resolve().parents[2] / "data"
+    return {
+        "controls": json.loads((root / "controls" / "controls.json").read_text(encoding="utf-8")),
+        "threats": json.loads((root / "threats" / "threats.json").read_text(encoding="utf-8")),
+    }
+
+
+@app.get("/legacy")
+def serve_legacy():
+    legacy_file = frontend_dir / "legacy-index.html"
+    if legacy_file.exists():
+        return FileResponse(str(legacy_file))
+    return FileResponse(str(frontend_dir / "index.html"))
 
 
 @app.get("/dashboard")

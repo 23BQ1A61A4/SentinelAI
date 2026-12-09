@@ -20,12 +20,12 @@
 In Windows File Explorer, open:
 `E:\3-2AllSub\4-1majorProject\sentinelaiMajorProject`
 
-1. **Launch Platform**: Double-click **`start_app.bat`**.
-   - Starts FastAPI on `http://localhost:8000`.
-   - Starts Streamlit on `http://localhost:8501`.
-   - Automatically opens your default browser to `http://localhost:8501`.
-2. **Run Tests**: Double-click **`run_tests.bat`**.
-3. **Validate Control Catalogue**: In `modules/security_control_catalogue/`, double-click **`run_validator.bat`**.
+1. **Launch Unified Web Platform (Primary Single-Server Website)**: Double-click **`START_WEBSITE.bat`**.
+   - Automatically creates `.venv` and installs `requirements-web.txt` on first run.
+   - Starts the unified FastAPI server + custom HTML/CSS/JS web interface at `http://127.0.0.1:8000` (with `/legacy` preserved and interactive API docs at `/docs`).
+2. **Launch Optional Streamlit Dashboard**: Double-click **`start_app.bat`** (requires `requirements.txt` installed; starts FastAPI `:8000` + Streamlit `:8501`).
+3. **Run Tests**: Run `.venv\Scripts\python.exe -m pytest backend/tests -q` or double-click **`run_tests.bat`**.
+4. **Validate Control Catalogue**: In `modules/security_control_catalogue/`, double-click **`run_validator.bat`**.
 
 ---
 
